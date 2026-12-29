@@ -1,0 +1,668 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Cpu,
+  Lock,
+  Play,
+  Plus,
+  Search,
+  RefreshCw,
+  ShieldAlert,
+  Star,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import { orbitApi } from "../services/api";
+import type {
+  AgentTask,
+  ApprovalRequest,
+  MemoryItem,
+  SystemStats,
+  ToolExecution,
+  ToolSpec,
+} from "../types/orbit";
+
+interface PlannedStep {
+  id: number;
+  title: string;
+  tool: string | null;
+  arguments: Record<string, unknown>;
+  requires_approval: boolean;
+  status: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseAgentSteps(serialized: string): PlannedStep[] {
+  try {
+    const parsed: unknown = JSON.parse(serialized || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((value): PlannedStep[] => {
+      if (!isRecord(value)) return [];
+      return [{
+        id: typeof value.id === "number" ? value.id : 0,
+        title: typeof value.title === "string" ? value.title : "Step",
+        tool: typeof value.tool === "string" ? value.tool : null,
+        arguments: isRecord(value.arguments) ? value.arguments : {},
+        requires_approval: value.requires_approval === true,
+        status: typeof value.status === "string" ? value.status : "pending",
+      }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function parseApprovalPayload(approval: ApprovalRequest): Record<string, unknown> | null {
+  try {
+    const payload: unknown = JSON.parse(approval.payload_json);
+    return isRecord(payload) ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+function isToolApproval(approval: ApprovalRequest): boolean {
+  return approval.resource_summary === `tool:${approval.action_type}` &&
+    approval.status === "approved" &&
+    approval.consumed_at === null &&
+    parseApprovalPayload(approval) !== null;
+}
+
+export function MemoryView() {
+  const [items, setItems] = useState<MemoryItem[]>([]);
+  const [query, setQuery] = useState("");
+  const [filterType, setFilterType] = useState("");
+  const [content, setContent] = useState("");
+  const [memoryType, setMemoryType] = useState("fact");
+  const [tags, setTags] = useState("");
+  const [importance, setImportance] = useState(4);
+
+  const load = useCallback(async () => {
+    const data = await orbitApi.listMemories(query, filterType);
+    setItems(data);
+  }, [query, filterType]);
+
+  useEffect(() => {
+    load().catch(() => {});
+  }, [load]);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!content.trim()) return;
+    await orbitApi.createMemory({
+      memory_type: memoryType,
+      content,
+      tags,
+      importance,
+      is_private: true,
+    });
+    setContent("");
+    setTags("");
+    load();
+  };
+
+  return (
+    <div className="h-full flex flex-col gap-4 overflow-y-auto pr-1">
+      <div className="hud-panel rounded-2xl p-5">
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-100">Persistent Memory Vault</h2>
+            <p className="text-xs text-slate-400">
+              Your private, user-controlled knowledge base injected locally into ORBIT conversations.
+            </p>
+          </div>
+          <span className="flex items-center gap-1.5 text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-400/30 rounded-full px-3 py-1">
+            <Lock className="w-3 h-3" /> LOCAL SQLITE
+          </span>
+        </div>
+
+        <form onSubmit={handleAdd} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+          <select
+            value={memoryType}
+            onChange={(e) => setMemoryType(e.target.value)}
+            className="md:col-span-2 hud-card rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none"
+          >
+            <option value="fact">Fact</option>
+            <option value="preference">Preference</option>
+            <option value="project">Project</option>
+            <option value="rule">Rule</option>
+            <option value="note">Note</option>
+          </select>
+          <input
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            placeholder="Remember something important for next time..."
+            className="md:col-span-5 hud-card rounded-xl px-3.5 py-2.5 text-sm text-slate-100 outline-none focus:border-cyan-400/50"
+          />
+          <input
+            value={tags}
+            onChange={(e) => setTags(e.target.value)}
+            placeholder="Tags (comma-separated)"
+            className="md:col-span-2 hud-card rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none"
+          />
+          <select
+            value={importance}
+            onChange={(e) => setImportance(Number(e.target.value))}
+            className="md:col-span-1 hud-card rounded-xl px-2 py-2.5 text-xs text-amber-300 outline-none"
+          >
+            {[5, 4, 3, 2, 1].map((n) => (
+              <option key={n} value={n}>
+                ★ {n}
+              </option>
+            ))}
+          </select>
+          <button
+            type="submit"
+            className="md:col-span-2 bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-100 rounded-xl px-3 py-2.5 text-xs font-medium flex items-center justify-center gap-1.5"
+          >
+            <Plus className="w-3.5 h-3.5" /> Save Memory
+          </button>
+        </form>
+      </div>
+
+      <div className="flex items-center gap-2.5">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search memories..."
+            className="w-full hud-card rounded-xl pl-9 pr-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-400/50"
+          />
+        </div>
+        <select
+          value={filterType}
+          onChange={(e) => setFilterType(e.target.value)}
+          className="hud-card rounded-xl px-3 py-2 text-xs text-slate-200 outline-none"
+        >
+          <option value="">All types</option>
+          <option value="fact">Fact</option>
+          <option value="preference">Preference</option>
+          <option value="project">Project</option>
+          <option value="rule">Rule</option>
+          <option value="note">Note</option>
+        </select>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        {items.map((item) => (
+          <div key={item.id} className="hud-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/25">
+                  {item.memory_type}
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="flex items-center gap-0.5 text-[11px] text-amber-300">
+                    <Star className="w-3 h-3 fill-amber-300" /> {item.importance}
+                  </span>
+                  <button
+                    onClick={() => orbitApi.deleteMemory(item.id).then(load)}
+                    className="text-slate-500 hover:text-rose-400 transition"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <p className="text-sm text-slate-100 leading-relaxed">{item.content}</p>
+            </div>
+            {item.tags && (
+              <p className="text-[11px] font-mono text-slate-400">#{item.tags.replaceAll(",", " #")}</p>
+            )}
+          </div>
+        ))}
+        {items.length === 0 && (
+          <div className="hud-card rounded-2xl p-8 text-center text-sm text-slate-400 md:col-span-2">
+            No memories stored yet. Add your preferences, active projects, or rules above.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function AgentsView() {
+  const [stats, setStats] = useState<SystemStats | null>(null);
+  const [tools, setTools] = useState<ToolSpec[]>([]);
+  const [history, setHistory] = useState<ToolExecution[]>([]);
+  const [tasks, setTasks] = useState<AgentTask[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [agentApprovalIds, setAgentApprovalIds] = useState<Record<string, string[]>>({});
+  const [approvalNotice, setApprovalNotice] = useState("");
+  const [objective, setObjective] = useState("");
+  const [appChoice, setAppChoice] = useState("notepad");
+  const [busy, setBusy] = useState(false);
+
+  const loadAll = useCallback(async () => {
+    const [st, tl, hist, tk, approvalRequests] = await Promise.all([
+      orbitApi.systemStats(),
+      orbitApi.listTools(),
+      orbitApi.toolHistory(),
+      orbitApi.listAgentTasks(),
+      orbitApi.listApprovals(),
+    ]);
+    setStats(st);
+    setTools(tl);
+    setHistory(hist);
+    setTasks(tk);
+    setApprovals(approvalRequests);
+  }, []);
+
+  useEffect(() => {
+    loadAll().catch(() => {});
+  }, [loadAll]);
+
+  const handlePlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!objective.trim()) return;
+    setBusy(true);
+    try {
+      await orbitApi.createAgentPlan(objective);
+      setObjective("");
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "Unable to create the agent plan.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const requestApproval = async (actionType: string, args: Record<string, unknown>) => {
+    const request = await orbitApi.createApprovalRequest({
+      action_type: actionType,
+      resource_summary: `tool:${actionType}`,
+      payload: args,
+    });
+    setApprovalNotice(`Approval request created: ${request.id}`);
+    await loadAll();
+  };
+
+  const handleQuickTool = async (name: string, args: Record<string, unknown> = {}) => {
+    const spec = tools.find((tool) => tool.name === name);
+    if (spec?.requires_approval) {
+      await requestApproval(name, args);
+      return;
+    }
+    await orbitApi.executeTool(name, args);
+    await loadAll();
+  };
+
+  const requestAgentApprovals = async (task: AgentTask, steps: PlannedStep[]) => {
+    const sensitiveSteps = steps.filter((step) => step.requires_approval && step.tool);
+    if (sensitiveSteps.length === 0) return;
+    setBusy(true);
+    setApprovalNotice("");
+    const ids: string[] = [];
+    try {
+      for (const step of sensitiveSteps) {
+        const actionType = step.tool;
+        if (!actionType) continue;
+        const request = await orbitApi.createApprovalRequest({
+          action_type: actionType,
+          resource_summary: `tool:${actionType}`,
+          payload: step.arguments,
+        });
+        ids.push(request.id);
+      }
+      setAgentApprovalIds((current) => ({ ...current, [task.id]: ids }));
+      setApprovalNotice(`Created ${ids.length} exact approval request(s) for task ${task.id}.`);
+      await loadAll();
+    } catch (caught) {
+      if (ids.length > 0) {
+        setAgentApprovalIds((current) => ({ ...current, [task.id]: ids }));
+        setApprovalNotice(`Created ${ids.length} of ${sensitiveSteps.length} request(s); the remaining request failed.`);
+      } else {
+        setApprovalNotice(caught instanceof Error ? caught.message : "Unable to create approval requests.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const executeApprovedTool = async (approval: ApprovalRequest) => {
+    const payload = parseApprovalPayload(approval);
+    if (!payload || !isToolApproval(approval)) {
+      setApprovalNotice("This approval is no longer available for an exact tool execution.");
+      return;
+    }
+    setBusy(true);
+    setApprovalNotice("");
+    try {
+      await orbitApi.executeTool(approval.action_type, payload, approval.id);
+      setApprovalNotice(`Executed the approved action using request ${approval.id}.`);
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "The approved action could not be executed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="h-full flex flex-col gap-4 overflow-y-auto pr-1">
+      {/* Live Telemetry Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {[
+          { label: "CPU LOAD", value: stats ? `${stats.cpu_percent}%` : "--", sub: stats ? `${stats.cpu_cores} logical cores` : "" },
+          { label: "MEMORY", value: stats ? `${stats.ram_used_gb} / ${stats.ram_total_gb} GB` : "--", sub: stats ? `${stats.ram_percent}% used` : "" },
+          { label: "DISK FREE", value: stats ? `${stats.disk_free_gb} GB` : "--", sub: stats ? `${stats.disk_percent}% used` : "" },
+          { label: "PLATFORM", value: stats?.os ?? "Windows", sub: "Allowlist Guard Active" },
+        ].map((card) => (
+          <div key={card.label} className="hud-panel rounded-2xl p-4">
+            <p className="text-[10px] font-mono tracking-[0.18em] text-cyan-300/80">{card.label}</p>
+            <p className="text-xl font-semibold text-slate-100 mt-1">{card.value}</p>
+            <p className="text-[11px] text-slate-400 mt-0.5">{card.sub}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Agent Planner */}
+      <div className="hud-panel rounded-2xl p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <Cpu className="w-5 h-5 text-cyan-300" />
+          <div>
+            <h2 className="text-base font-semibold text-slate-100">Autonomous Agent Planner</h2>
+            <p className="text-xs text-slate-400">
+              Break multi-step goals into verifiable tool plans with explicit approval gates.
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handlePlan} className="flex gap-2.5">
+          <input
+            value={objective}
+            onChange={(e) => setObjective(e.target.value)}
+            placeholder='e.g. "Check system health and analyze my project workspace"'
+            className="flex-1 hud-card rounded-xl px-4 py-2.5 text-sm text-slate-100 outline-none focus:border-cyan-400/50"
+          />
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-4 py-2.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-100 text-sm font-medium"
+          >
+            {busy ? "Planning..." : "Create Plan"}
+          </button>
+        </form>
+
+        <div className="space-y-2.5">
+          {tasks.map((task) => {
+            const steps = parseAgentSteps(task.steps_json);
+            const sensitiveSteps = steps.filter((step) => step.requires_approval && step.tool);
+            const approvalIds = agentApprovalIds[task.id] ?? [];
+            const allApprovalsApproved =
+              sensitiveSteps.length > 0 &&
+              approvalIds.length === sensitiveSteps.length &&
+              approvalIds.every((id) => approvals.some((approval) => approval.id === id && approval.status === "approved"));
+            return (
+              <div key={task.id} className="hud-card rounded-xl p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-medium text-slate-100">{task.objective}</p>
+                    <p className="text-[11px] font-mono text-slate-400">
+                      STATUS: {task.status.toUpperCase()} {task.result_summary ? `· ${task.result_summary}` : ""}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {task.requires_approval ? (
+                      <>
+                      <button
+                        onClick={() => void requestAgentApprovals(task, steps)}
+                        disabled={busy || sensitiveSteps.length === 0}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-200 text-xs flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5" /> Request exact approvals
+                      </button>
+                      <button
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await orbitApi.executeAgentTask(task.id, approvalIds);
+                            await loadAll();
+                          } catch (caught) {
+                            setApprovalNotice(caught instanceof Error ? caught.message : "Agent execution failed.");
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        disabled={busy || !allApprovalsApproved}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-xs flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Run with approved IDs
+                      </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await orbitApi.executeAgentTask(task.id);
+                            await loadAll();
+                          } catch (caught) {
+                            setApprovalNotice(caught instanceof Error ? caught.message : "Agent execution failed.");
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        disabled={busy}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-xs flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Run
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {task.requires_approval && (
+                  <p className="text-[11px] text-amber-200/80">
+                    Exact request IDs: {approvalIds.length > 0 ? approvalIds.join(", ") : "not created"}
+                    {sensitiveSteps.length > 0 && ` · ${approvalIds.length}/${sensitiveSteps.length} request(s)`}
+                  </p>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                  {steps.map((s) => (
+                    <div key={s.id} className="text-xs text-slate-300 bg-black/25 rounded-lg px-3 py-1.5 flex items-center justify-between">
+                      <span className="truncate">
+                        {s.id}. {s.title}
+                      </span>
+                      <span className="font-mono text-[10px] text-cyan-300 shrink-0 ml-2">
+                        {s.status ?? "pending"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Server-backed Approval Queue */}
+      <div className="hud-panel rounded-2xl p-5 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-amber-300" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">Approval Requests</h3>
+              <p className="text-[11px] text-slate-400">Review exact action, resource, payload, hash, and request ID before deciding.</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="flex items-center gap-1 rounded-lg border border-cyan-400/30 px-2.5 py-2 text-xs text-cyan-100 hover:bg-cyan-500/10"
+          >
+            <RefreshCw className="w-3 h-3" /> Refresh
+          </button>
+        </div>
+        {approvalNotice && <p role="status" className="text-xs text-cyan-200">{approvalNotice}</p>}
+        <div className="space-y-2">
+          {approvals.map((approval) => (
+            <article key={approval.id} className="hud-card rounded-xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-100">
+                    {approval.action_type} <span className="font-normal text-slate-400">· {approval.resource_summary}</span>
+                  </p>
+                  <p className="break-all font-mono text-[10px] text-cyan-200">Request ID: {approval.id}</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className={`rounded-full px-2 py-1 text-[10px] uppercase ${
+                    approval.status === "approved"
+                      ? "bg-emerald-500/15 text-emerald-200"
+                      : approval.status === "pending"
+                        ? "bg-amber-500/15 text-amber-200"
+                        : "bg-slate-500/15 text-slate-300"
+                  }`}>
+                    {approval.status}
+                  </span>
+                  {approval.status === "pending" && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await orbitApi.decideApproval(approval.id, "approve");
+                            await loadAll();
+                          } catch (caught) {
+                            setApprovalNotice(caught instanceof Error ? caught.message : "Approval decision failed.");
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="rounded-lg border border-emerald-400/30 px-2 py-1 text-[10px] text-emerald-200 disabled:opacity-50"
+                      >
+                        Approve this ID
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await orbitApi.decideApproval(approval.id, "deny");
+                            await loadAll();
+                          } catch (caught) {
+                            setApprovalNotice(caught instanceof Error ? caught.message : "Approval decision failed.");
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="rounded-lg border border-rose-400/30 px-2 py-1 text-[10px] text-rose-200 disabled:opacity-50"
+                      >
+                        Deny
+                      </button>
+                    </>
+                  )}
+                  {isToolApproval(approval) && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void executeApprovedTool(approval)}
+                      className="rounded-lg border border-cyan-400/35 bg-cyan-500/10 px-2 py-1 text-[10px] text-cyan-100 disabled:opacity-50"
+                    >
+                      Execute exact action
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="break-all font-mono text-[10px] text-slate-500">Action hash: {approval.action_hash}</p>
+              <details>
+                <summary className="cursor-pointer text-[10px] text-slate-300">Exact authorized payload</summary>
+                <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black/30 p-2 text-[10px] text-slate-200">
+                  {JSON.stringify(parseApprovalPayload(approval) ?? approval.payload_json, null, 2)}
+                </pre>
+              </details>
+            </article>
+          ))}
+          {approvals.length === 0 && (
+            <p className="text-xs text-slate-500">No approval requests recorded.</p>
+          )}
+        </div>
+      </div>
+
+      {/* Desktop Control Allowlist */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="hud-panel rounded-2xl p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Terminal className="w-4 h-4 text-cyan-300" />
+            <h3 className="text-sm font-semibold text-slate-100">Allowlisted Desktop Controls</h3>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => handleQuickTool("system_status")}
+              className="hud-card hover:border-cyan-400/45 px-3 py-2 rounded-xl text-xs text-slate-200"
+            >
+              Run System Check
+            </button>
+            <button
+              onClick={() => handleQuickTool("analyze_project")}
+              className="hud-card hover:border-cyan-400/45 px-3 py-2 rounded-xl text-xs text-slate-200"
+            >
+              Analyze Workspace
+            </button>
+            <button
+              onClick={() => handleQuickTool("list_allowed_apps")}
+              className="hud-card hover:border-cyan-400/45 px-3 py-2 rounded-xl text-xs text-slate-200"
+            >
+              Show Allowed Apps
+            </button>
+          </div>
+          <div className="flex gap-2 pt-1">
+            <select
+              value={appChoice}
+              onChange={(e) => setAppChoice(e.target.value)}
+              className="hud-card rounded-xl px-3 py-2 text-xs text-slate-200 outline-none flex-1"
+            >
+              {["notepad", "calculator", "explorer", "vscode", "terminal", "paint", "task_manager"].map((app) => (
+                <option key={app} value={app}>
+                  {app}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => handleQuickTool("launch_app", { app_name: appChoice })}
+              className="px-3.5 py-2 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-100 text-xs font-medium"
+            >
+              Request Approval
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-500">
+            {tools.length} registered tools. Arbitrary shell execution is permanently disabled.
+          </p>
+        </div>
+
+        <div className="hud-panel rounded-2xl p-5 space-y-2.5">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-sm font-semibold text-slate-100">Execution Audit Log</h3>
+          </div>
+          <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+            {history.map((h) => (
+              <div key={h.id} className="hud-card rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2">
+                <span className="font-mono text-cyan-200 truncate">{h.tool_name}</span>
+                <span
+                  className={`font-mono text-[10px] ${
+                    h.execution_status === "success"
+                      ? "text-emerald-400"
+                      : h.execution_status === "blocked"
+                      ? "text-amber-300"
+                      : "text-rose-400"
+                  }`}
+                >
+                  {h.execution_status.toUpperCase()} · {h.approval_status}
+                </span>
+              </div>
+            ))}
+            {history.length === 0 && (
+              <p className="text-xs text-slate-500">No tool executions recorded yet.</p>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

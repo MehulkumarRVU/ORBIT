@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.core.database import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _uuid() -> str:
+    return str(uuid.uuid4())
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(200), default="New Conversation")
+    language: Mapped[str] = mapped_column(String(20), default="en")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    messages: Mapped[list[Message]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="Message.created_at",
+    )
+
+
+class Message(Base):
+    __tablename__ = "messages"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        index=True,
+    )
+    role: Mapped[str] = mapped_column(String(20))  # user | assistant | system
+    content: Mapped[str] = mapped_column(Text)
+    provider: Mapped[str] = mapped_column(String(60), default="local")
+    model: Mapped[str] = mapped_column(String(120), default="")
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+
+class Memory(Base):
+    __tablename__ = "memories"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    memory_type: Mapped[str] = mapped_column(String(40), default="fact", index=True)  # fact | preference | project | note | rule
+    content: Mapped[str] = mapped_column(Text)
+    tags: Mapped[str] = mapped_column(String(300), default="")
+    importance: Mapped[int] = mapped_column(Integer, default=3)  # 1..5
+    is_private: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ToolExecution(Base):
+    __tablename__ = "tool_executions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tool_name: Mapped[str] = mapped_column(String(100), index=True)
+    input_json: Mapped[str] = mapped_column(Text, default="{}")
+    output_json: Mapped[str] = mapped_column(Text, default="{}")
+    approval_status: Mapped[str] = mapped_column(String(30), default="auto")  # auto | pending | approved | denied
+    execution_status: Mapped[str] = mapped_column(String(30), default="success")  # success | failed | blocked
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class AgentTask(Base):
+    __tablename__ = "agent_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    objective: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(30), default="planned", index=True)  # planned | awaiting_approval | running | completed | failed
+    steps_json: Mapped[str] = mapped_column(Text, default="[]")
+    result_summary: Mapped[str] = mapped_column(Text, default="")
+    requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class EmailDraft(Base):
+    __tablename__ = "email_drafts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    to_address: Mapped[str] = mapped_column(String(255), default="")
+    subject: Mapped[str] = mapped_column(String(300), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    tone: Mapped[str] = mapped_column(String(40), default="professional")
+    category: Mapped[str] = mapped_column(String(40), default="general")  # general | outreach | reply | follow_up
+    status: Mapped[str] = mapped_column(String(30), default="draft")  # draft | approved | sent | archived
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class FreelanceLead(Base):
+    __tablename__ = "freelance_leads"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    client_name: Mapped[str] = mapped_column(String(200))
+    company: Mapped[str] = mapped_column(String(200), default="")
+    contact_email: Mapped[str] = mapped_column(String(255), default="")
+    source: Mapped[str] = mapped_column(String(100), default="LinkedIn")
+    project_title: Mapped[str] = mapped_column(String(300), default="")
+    budget_inr: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(40), default="lead", index=True)  # lead | contacted | proposal_sent | won | lost
+    score: Mapped[int] = mapped_column(Integer, default=50)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    proposal_text: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class IncomeEntry(Base):
+    __tablename__ = "income_entries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    source: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(String(300), default="")
+    amount_inr: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(30), default="received")  # expected | invoiced | received
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class SocialAccount(Base):
+    __tablename__ = "social_accounts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    platform: Mapped[str] = mapped_column(String(40))  # linkedin | x | instagram | youtube | github
+    handle: Mapped[str] = mapped_column(String(120))
+    display_name: Mapped[str] = mapped_column(String(200), default="")
+    connection_status: Mapped[str] = mapped_column(String(30), default="configured_local")  # configured_local | connected | disconnected
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class SocialPost(Base):
+    __tablename__ = "social_posts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    platform: Mapped[str] = mapped_column(String(40), default="linkedin")
+    title: Mapped[str] = mapped_column(String(250), default="")
+    content: Mapped[str] = mapped_column(Text, default="")
+    hashtags: Mapped[str] = mapped_column(String(300), default="")
+    scheduled_for: Mapped[str] = mapped_column(String(60), default="")
+    status: Mapped[str] = mapped_column(String(30), default="draft")  # draft | approved | scheduled | published
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class VideoProject(Base):
+    __tablename__ = "video_projects"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(250))
+    topic: Mapped[str] = mapped_column(Text, default="")
+    platform: Mapped[str] = mapped_column(String(40), default="youtube_shorts")  # youtube | youtube_shorts | instagram_reel | linkedin
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=45)
+    language: Mapped[str] = mapped_column(String(20), default="en")
+    script_text: Mapped[str] = mapped_column(Text, default="")
+    scenes_json: Mapped[str] = mapped_column(Text, default="[]")
+    status: Mapped[str] = mapped_column(String(30), default="draft")  # draft | scripted | rendering | rendered | failed
+    output_path: Mapped[str] = mapped_column(String(500), default="")
+    render_log: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class PairedDevice(Base):
+    __tablename__ = "paired_devices"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    device_name: Mapped[str] = mapped_column(String(120))
+    platform: Mapped[str] = mapped_column(String(40), default="android")
+    pairing_code: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    token_preview: Mapped[str] = mapped_column(String(24), default="")
+    token_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True)
+    permissions: Mapped[str] = mapped_column(String(300), default="chat,voice,memory_read")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SystemControlState(Base):
+    """Singleton persisted global Emergency Stop / runtime control state."""
+
+    __tablename__ = "system_control_state"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default="global")
+    mode: Mapped[str] = mapped_column(String(30), default="active")  # active | emergency_stopped
+    reason: Mapped[str] = mapped_column(Text, default="")
+    triggered_by: Mapped[str] = mapped_column(String(120), default="")
+    triggered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class ApprovalRequest(Base):
+    """Single-use, payload-bound approval request for Yellow Zone operations."""
+
+    __tablename__ = "approval_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    action_type: Mapped[str] = mapped_column(String(100), index=True)
+    zone: Mapped[str] = mapped_column(String(20), default="yellow")
+    resource_summary: Mapped[str] = mapped_column(String(300), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    action_hash: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)  # pending | approved | consumed | denied | cancelled | expired
+    requested_by: Mapped[str] = mapped_column(String(120), default="system")
+    decision_note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DailyPolicyLimit(Base):
+    """Reusable, revocable, atomically enforced daily quota for approved Yellow Zone actions."""
+
+    __tablename__ = "daily_policy_limits"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    action_type: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    max_per_day: Mapped[int] = mapped_column(Integer, default=0)
+    used_today: Mapped[int] = mapped_column(Integer, default=0)
+    quota_date: Mapped[str] = mapped_column(String(10), default="")  # YYYY-MM-DD (UTC)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

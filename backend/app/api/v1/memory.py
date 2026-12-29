@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.memory.service import MemoryService
+from app.schemas.schemas import MemoryCreate, MemoryOut, MemoryUpdate
+from app.security.auth import require_owner_auth
+
+router = APIRouter(prefix="/memory")
+
+
+@router.get("", response_model=list[MemoryOut])
+def list_memories(
+    q: str = Query(default=""),
+    memory_type: str = Query(default=""),
+    db: Session = Depends(get_db),
+) -> list[MemoryOut]:
+    return [MemoryOut.model_validate(m) for m in MemoryService(db).list_memories(query=q, memory_type=memory_type)]
+
+
+@router.post("", response_model=MemoryOut, status_code=201)
+def create_memory(payload: MemoryCreate, db: Session = Depends(get_db)) -> MemoryOut:
+    try:
+        return MemoryOut.model_validate(MemoryService(db).create_memory(payload))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.patch("/{memory_id}", response_model=MemoryOut)
+def update_memory(memory_id: str, payload: MemoryUpdate, db: Session = Depends(get_db)) -> MemoryOut:
+    try:
+        updated = MemoryService(db).update_memory(memory_id, payload)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return MemoryOut.model_validate(updated)
+
+
+@router.delete("/{memory_id}")
+def delete_memory(
+    memory_id: str,
+    approval_id: str | None = None,
+    db: Session = Depends(get_db),
+    _actor: str = Depends(require_owner_auth),
+) -> dict:
+    try:
+        deleted = MemoryService(db).delete_memory(memory_id, approval_id=approval_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"deleted": True, "id": memory_id}

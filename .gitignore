@@ -1,0 +1,84 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!**/.env.example
+.envrc
+.env.local
+.env.*.local
+*.key
+*.pem
+*.ppk
+*.p8
+*.p12
+*.pfx
+*.cer
+*.crt
+*.der
+*.p7b
+*.p7c
+*.jks
+*.keystore
+id_rsa
+id_rsa_*
+id_ed25519
+id_ed25519_*
+id_ecdsa
+id_ecdsa_*
+id_dsa
+id_dsa_*
+
+# Logs and backups
+*.log
+*.log.*
+logs/
+log/
+*.bak
+*.backup
+*.old
+*.orig
+*.save
+*~
+
+# Databases & local media outputs
+*.db
+*.sqlite
+*.sqlite3
+local-runtime/renders/
+local-runtime/assets/
+backend/data/
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Tauri / Rust
+apps/desktop/src-tauri/target/
+
+# Android / Expo
+apps/android/.expo/
+apps/android/android/
+apps/android/ios/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

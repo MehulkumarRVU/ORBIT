@@ -1,0 +1,296 @@
+# ORBIT — Project Status
+
+**Current Sprint:** Sprint 2 — Integration, Safety & Real-World Validation
+
+**Status:** Sprint 2 Task 5 native Windows build remains blocked pending IT/Security review: Code Integrity blocks the Rust 1.101.0 compiler driver and Tauri CLI native binding. Browser/frontend/backend validation passed independently. Git provenance investigation found an empty local repository with no canonical remote identified; private GitHub repositories could not be checked because GitHub CLI is unauthenticated. Wake-word activation remains unimplemented and under investigation; no microphone capture or wake-word dependencies were added. No security bypasses, policy modifications, Git history changes, commits, or pushes.
+
+## Completed Milestones
+
+- [x] Hardware & environment audit (`docs/development/environment.md`)
+- [x] Repository structure & docs (`PRD.md`, `TECH.md`, `IMPLEMENTATION.md`, `AGENTS.md`, `README.md`, `.gitignore`, `.env.example`, ADR 0001)
+- [x] FastAPI backend core & SQLite database (`backend/app/main.py`, `backend/app/core/*`, `backend/app/models/entities.py`, `backend/app/schemas/schemas.py`)
+- [x] Hybrid AI router (Ollama local-first + optional Gemini / OpenAI-compatible cloud adapter), persistent memory vault CRUD, allowlisted Windows tool registry & audit log
+- [x] Agent orchestrator with basic approval gates + Email Assistant, Freelance CRM / Proposal / ₹ Income Tracker, Social Studio, Video Studio (script + SRT + local FFmpeg MP4 render), and Android Pairing APIs
+- [x] Tauri 2 + React + TypeScript + Tailwind CSS desktop command center (`apps/desktop`) with JARVIS-inspired HUD, animated voice orb, and multilingual EN/HI/Hinglish voice controls
+- [x] Android companion Expo scaffold (`apps/android`) & shared API contracts (`packages/shared-contracts`)
+- [x] Automated test suite & Vite production build verified
+- [x] **Sprint 2 Implementation Audit** (`docs/development/SPRINT_2_AUDIT.md`) — live Ollama probed online, security gaps & missing master-spec modules documented
+- [x] **Sprint 2 Task 1 — Emergency Stop, Policy Engine & Server-Side Approvals** — persistent global stop, centralized authorization, exact action/resource/payload approvals, atomic single-use approval/quota checks, and append-only audit logs
+- [x] **Sprint 2 Task 2 — Security Hardening** — removed shell launchers, safely opens Windows Settings, uses FFmpeg UTF-8 text files with expansion disabled, stores/verifies full pairing-token hashes, enforces configured `ORBIT_API_TOKEN`, and limits default file roots to the ORBIT workspace
+- [x] **Sprint 2 Task 4 — Desktop Safety UI and Integration Fixes** — configurable API base, in-memory Bearer authentication, backend-driven Emergency Stop and explicit resume, exact server-side approval UI, surfaced connection/auth errors, CommandView hook-order fix, and remediated frontend dependency advisories
+- [x] Preserved all 12 pre-existing SQLite tables; added only `system_control_state`, `approval_requests`, and `daily_policy_limits`
+
+## Sprint 2 — Milestone Status
+
+- [x] Task 1: Emergency Stop (`"ORBIT, stop all operations."`) + Green/Yellow/Red Policy Engine + server-side `ApprovalRequest` lifecycle
+- [x] Task 2: Security hardening (FFmpeg textfile rendering, shell-free launcher allowlist, workspace-only default paths, pairing token hash/verify, API token enforcement)
+- [x] Task 3: Live integration verification — Ollama EN/HI/Hinglish, SQLite restart persistence, security flows, pairing, audit-log immutability, and real FFmpeg title rendering verified
+- [x] Task 4: Desktop safety UI (Emergency Stop control, `VITE_ORBIT_API_BASE`, `CommandView` hook cleanup, `npm audit`)
+- [ ] Task 5: Tauri 2 native build readiness — Tauri config and Windows icons are present; native build and launch remain blocked by the Rust MSRV mismatch and Tauri CLI policy restriction.
+- [x] Task 5A: Read-only diagnosis of Rust, Windows Code Integrity, Git tracking state, and native build prerequisites; remediation is pending approval.
+- [ ] Task 5B: Side-by-side Rust 1.101.0 installed, but compiler execution is blocked by Code Integrity; Cargo validation/build stopped before running.
+
+## Verification Results
+
+- **Backend (`pytest -q`):** `24 passed` in `10.86s`; existing deprecation notices remain for the unset `pytest-asyncio` fixture-loop scope and Starlette's `httpx` TestClient integration.
+- **Sprint 2 Task 3 — Ollama:** Live requests to local `qwen2.5-coder:7b` returned English, Hinglish, and Hindi responses from `ollama` with `fallback_used=false`. Hindi response was inspected as Unicode (45 Devanagari codepoints), avoiding console-encoding ambiguity.
+- **Sprint 2 Task 3 — FFmpeg repair:** Implicit font discovery in the Windows FFmpeg build crashed with `3221225477` (`0xC0000005`) while Fontconfig reported its default config missing. The renderer now copies the locally installed `%WINDIR%\Fonts\Nirmala.ttc` into its temporary render directory and passes that relative `fontfile` to both `drawtext` filters; UTF-8 `textfile` input and `expansion=none` are preserved. Normal and special-character renders produced 5-second H.264 MP4s (1280x720; 12,349 and 15,935 bytes). `ffprobe`, full decode, and frame extraction all returned exit code 0. Extracted frames visibly showed the normal title and the literal special title `Orbit %{1+1};drawtext=text=INJECTED: 'नमस्ते' café`.
+- If title rendering fails but a canvas fallback can be generated, the project now remains `failed` and the log explicitly says that only a blank canvas was produced; missing local font files also fail explicitly.
+- **Sprint 2 Task 3 — SQLite:** A memory record and an existing conversation both remained readable after stopping and restarting the backend against the same isolated file-backed SQLite database. Emergency Stop also remained active across that restart.
+- **Sprint 2 Task 3 — Security:** With `ORBIT_API_TOKEN` configured, missing-token access returned `401` and valid-token access returned `200`. Emergency Stop blocked chat (`403`) and persisted across restart; unauthenticated resume returned `401`, unconfirmed resume returned `400`, and authenticated explicit resume returned `200`. An unapproved delete and an approval used against a different resource returned `403`; the approved exact-resource delete returned `200`.
+- **Sprint 2 Task 3 — Pairing and audit:** Valid pairing verification returned `200`, invalid pairing returned `401`, and device listings did not expose raw access tokens. ORM update and delete attempts against `tool_executions` were both rejected by SQLite triggers, with the audit-row count unchanged.
+- **Sprint 2 Task 4 — Desktop tests/build:** `npm test` passed (`6 passed`); `npm run build` passed (`tsc` plus Vite production build, Vite 6.4.6).
+- **Sprint 2 Task 4 — Live desktop integration:** Ran the Vite desktop against an isolated backend configured through `VITE_ORBIT_API_BASE`. The HUD showed the backend's active state; clicking Emergency Stop changed it to stopped, and a sensitive `launch_app` request was blocked with `execution_status=blocked` and `approval_status=stopped`. Resume stayed disabled until the explicit confirmation checkbox was selected, then the backend returned to active. Stopping the isolated backend also produced the offline banner and a clear security-state-unavailable message.
+- **Sprint 2 Task 4 — Approval UI:** Created a `launch_app` approval request in the isolated database and verified the UI showed its exact request ID, action, `tool:launch_app` resource, action hash, and payload (`{"app_name":"notepad"}`). Denied the test request; did not approve or execute it, so no application was launched.
+- **Sprint 2 Task 4 — API authentication:** Frontend tests verified Bearer header injection, token removal from subsequent requests after clearing in-memory state, and surfaced HTTP 401 errors. The backend regression test `test_non_lockout_and_optional_token_auth` verifies loopback access when no token is configured, rejects missing/wrong tokens with 401 when configured, accepts valid Bearer and `X-Orbit-Token` headers, and keeps health access exempt. No actual credential was entered into the desktop or written to source.
+- **Sprint 2 Task 4 — Dependency security investigation (2026-12-29, pre-remediation):** `npm audit` exited `1`; npm reported 6 vulnerable package records (3 moderate, 3 critical) spanning 15 unique GHSA IDs. `npm audit --omit=dev` reported 0 vulnerabilities. Every affected lockfile entry was marked `dev: true`, so the findings affected test/build/development tooling rather than shipped runtime dependencies. The Vite/esbuild issues could still expose developer machines or CI while the dev server/tests run; ORBIT's Vite config binds to `127.0.0.1` by default, reducing LAN exposure but not patching vulnerable code. The npm severity totals aggregate vulnerable package records; the Vite aggregate included one high and one low advisory in addition to its critical advisory.
+
+  | Vulnerable package(s) and lockfile path(s) | Audit severity | Advisory IDs and affected ranges | `npm audit` fix availability |
+  |---|---|---|---|
+  | `vitest@2.1.9` (`node_modules/vitest`) | Critical | GHSA-5xrq-8626-4rwp: `<3.2.6` (Vitest UI server arbitrary file read/execute); it also inherits the mocker, tinypool, Vite, and vite-node findings below. | Common npm fix: `vitest@5.1.2`; major upgrade. |
+  | `@vitest/mocker@2.1.9` (`node_modules/vitest/node_modules/@vitest/mocker`) | Moderate | GHSA-82fw-gwwq-j7x9: `>=2.1.0 <4.1.11`; GHSA-qxg6-89mg-rqv8: `>=2.1.0-beta.7 <4.1.12`. | `@vitest/mocker@4.1.12` is the common patched version. |
+  | `tinypool@1.1.1` (`node_modules/tinypool`) | Critical | GHSA-5gmw-xhrv-c9v3: `<=2.1.0`; GHSA-85c8-ppgw-ccpr: `<2.1.2` (worker-option prototype-pollution/RCE findings). | `tinypool@2.1.2` clears both ranges; npm's common fix is Vitest 5.1.2. |
+  | `vite@5.4.21` (`node_modules/vite-node/node_modules/vite`, `node_modules/vitest/node_modules/vite`) | Critical aggregate | GHSA-4w7w-66w2-5vf9 `<=6.4.1`; GHSA-v6wh-96g9-6wx3 and GHSA-fx2h-pf6j-xcff `<=6.4.2`; GHSA-698v-4r3x-3vcv, GHSA-r825-w8mm-5pxw, GHSA-587h-7wmj-h5pm, GHSA-9jrq-w75r-8gcw, and GHSA-rq7h-c2jc-7f22 `<=6.4.3`; GHSA-p4f5-76q4-ffq7 `>=4.0.0 <6.4.6` (network-exposed dev-server RCE). The individual advisories include moderate, high, and low severities. | Vite `6.4.6` clears the reported Vite 6 ranges; npm's graph-wide fix is Vitest 5.1.2. |
+  | `esbuild@0.21.5` (`node_modules/vite-node/node_modules/esbuild`, `node_modules/vitest/node_modules/esbuild`) | Moderate | GHSA-67mh-4wv8-2f99: `<=0.24.2` (cross-origin requests can read dev-server responses). | `esbuild@0.25.0` or later; current top-level `esbuild@0.25.12` is already fixed. |
+  | `vite-node@2.1.9` (`node_modules/vite-node`) | Moderate | npm reports affected range `<=2.2.0-beta.2` through its vulnerable Vite dependency; no separate GHSA is attached to this package record. | Removed from Vitest 4's dependency graph; npm's graph-wide fix is Vitest 5.1.2. |
+
+  The pre-remediation lockfile's top-level `vite@6.4.6` and `esbuild@0.25.12` were fixed; vulnerable copies were nested under Vitest 2's old Vite 5 / vite-node stack. Registry metadata confirmed `vitest@4.1.12` depends on `@vitest/mocker@4.1.12`, accepts Vite `^6.0.0 || ^7.0.0 || ^8.0.0`, and no longer depends on vite-node or tinypool.
+
+  **Approved remediation applied:** `vite` is now `^6.4.6` and `vitest` is now `^4.1.12`; `package-lock.json` was regenerated through npm. The resolved tree has `@vitest/mocker@4.1.12`, Vite `6.4.6`, and esbuild `0.25.12`; vulnerable `vite-node` and `tinypool` are absent. `npm audit` and `npm audit --omit=dev` both report 0 vulnerabilities. No `--force` flag or new direct dependency was used.
+
+  This was a Vitest major-version migration (2 to 4). Vitest 4 requires Node >=20 and Vite >=6; the inspected host is Node 24.12.0 and meets that requirement. The npm-forced Vitest 5.1.2 recommendation is also a breaking major upgrade and requires Node >=22.12 plus Vite >=6.4.0, so Vitest 4.1.12 was the less disruptive common fix. Expected migration risks included mock/spy behavior, test discovery/excludes, coverage defaults/options, custom runner/config use, and build/test scripts. The current desktop has one small Vitest file, no coverage configuration, and `vitest run`; no application code changes were needed.
+- **Frontend after dependency remediation:** `npm test` passed (`6 passed`) on Vitest 4.1.12; `npm run build` passed on Vite 6.4.6.
+- **Backend regression suite after dependency remediation:** `24 passed` in `18.78s`; the existing `pytest-asyncio` fixture-loop and Starlette TestClient deprecation warnings remain.
+- **Sprint 2 Task 5 — Tauri config and icons:** `tauri.conf.json` parses as JSON; identifier `com.orbit.personal-ai`, product `ORBIT`, 1360×860 resizable window, dev URL `http://127.0.0.1:1420`, frontend output `../dist`, and active bundling were verified. All configured icon paths exist. PNG dimensions are 32×32, 128×128, 256×256, and 512×512; the ICO contains 16×16, 24×24, 32×32, 48×48, 64×64, and 256×256 images and loads through Windows GDI+. Icons use the existing ORBIT orb color/ring motif. The default capability remains limited to `core:default`; no Tauri plugins were added.
+- **Sprint 2 Task 5 — Rust and Windows prerequisites:** `cargo metadata --no-deps --format-version 1` parsed the manifest. `cargo check` and `cargo build --release` both stop before compiling ORBIT source: installed `rustc 1.93.0` is below `cargo-platform@0.3.5`'s required Rust `1.97`. The `x86_64-pc-windows-msvc` target, Visual Studio 2022 Build Tools (MSVC 14.44.35207; `cl.exe` and `link.exe` available after `vcvars64.bat`), and WebView2 Runtime 159.0.4402.78 are installed. Windows Application Control blocked the Tauri CLI native Node binding, so its CLI/schema validation and bundling could not run. No `target/release/orbit-desktop.exe` or native installer bundle was generated. The generated `Cargo.lock` records the dependency resolution that exposed this MSRV requirement.
+- **Sprint 2 Task 5 — Live desktop/backend integration:** With an isolated file-backed SQLite database and no configured API token, FastAPI health returned `healthy`, the HUD reported the backend online and `local_loopback`, and the backend reported Emergency Stop active after the HUD control was clicked. A `launch_app` request carrying client-supplied `approved: true` was blocked with `execution_status=blocked` and `approval_status=stopped`. Resume stayed disabled until the explicit confirmation checkbox was selected, then backend and HUD returned to active. The Agents & Tools UI displayed a server-created pending approval's exact ID, action, resource, hash, and payload; the test request was denied and not executed. The configured-token desktop entry flow was not run live; Bearer-token behavior and configured-token rejection/acceptance remain covered by frontend and backend regression tests.
+- **Sprint 2 Task 5 — Final verification:** `npm test` passed (`6 passed`); `npm run build` passed (`tsc` plus Vite 6.4.6 production build); `python -m pytest -q` passed (`24 passed`); `npm audit` reported `0 vulnerabilities`; and `git diff --check` passed. The frontend production output is `apps/desktop/dist/`; it is not a native desktop executable or installer.
+
+## Security Notes
+
+- Server-side approvals are single-use, expire, and are checked against exact action, resource, and canonical payload. Client-supplied `approved: true` and direct agent-task approval cannot bypass them.
+- Daily Yellow Zone policies use a conditional database increment and are tested under concurrent requests.
+- Emergency Stop survives backend restart, cancels queued work/approvals, blocks new authorized work, and requires owner authentication plus `confirm_resume=true` to resume.
+- SQLite triggers prevent updating or deleting `tool_executions`.
+- No dependencies were added. Task 4 added a masked token-entry field backed only by in-memory state; the token is not stored in localStorage/sessionStorage or embedded in Vite configuration. Server-side `SecurityAuthority` remains authoritative for stop, approvals, and sensitive execution.
+- Task 4 e2e integration used an isolated temporary SQLite database and loopback backend. The test approval was denied, the backend and Vite processes were stopped, and the temporary database plus SQLite sidecars were removed. The real API-token entry flow was not exercised end-to-end with a live token; bearer handling and token-required behavior were covered by frontend and backend automated tests.
+- Pairing returns the raw token only once at device creation; existing paired-device rows migrate additively with a null token hash and cannot authenticate until re-paired.
+- When `ORBIT_API_TOKEN` is configured, API routes require a Bearer or `X-Orbit-Token` header except health and pairing-token verification. Without it, existing loopback-only owner access is retained.
+- Task 3 verification used an isolated temporary database and a generated temporary API token; no production database or credentials were used. The temporary server and files were removed after verification.
+- **Remaining renderer limitation:** Windows installations without `%WINDIR%\Fonts\Nirmala.ttc` will report a failed render rather than use implicit font discovery or claim that a blank canvas contains the title.
+
+## Environment Notes
+
+- Python `3.13.14` in `backend/.venv` (Python 3.12 not installed on host).
+- Ollama `0.40.26` pre-installed with `qwen2.5-coder:7b` (auto-detected).
+- FFmpeg `9.1` available locally for MP4 video rendering.
+
+## Sprint 2 Task 5A — Native Build Environment Repair (investigation only)
+
+### Rust toolchain
+
+- Installed `rustc` and Cargo are both `1.93.0`; active/default toolchain is `stable-x86_64-pc-windows-msvc`, with `x86_64-pc-windows-msvc` installed.
+- `rustup check` reports stable `1.101.0` available (official release dated 2026-12-22); rustup itself is `1.28.2`, with `1.29.4` available.
+- The locked dependency declares `cargo-platform 0.3.5` with `rust-version = "1.97"`. `cargo tree -i cargo-platform --locked` traces it through `cargo_metadata 0.23.1` and `tauri-utils 2.11.1` to `tauri-build 2.8.1` and `tauri 2.13.1`. This confirms the build failure is an MSRV mismatch, not a Rust source diagnostic.
+- Recommended, not applied: install `1.101.0-x86_64-pc-windows-msvc` side-by-side and run Cargo with that explicit toolchain. This meets the dependency MSRV without downgrading dependencies or changing the existing default toolchain. The official release is documented at https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/.
+
+### Windows Application Control
+
+- Code Integrity Operational events `3033` and `3077` at `2026-12-29 23:56:12 +05:30` identify `node.exe` loading `apps/desktop/node_modules/@tauri-apps/cli-win32-x64-msvc/cli.win32-x64-msvc.node`.
+- Event `3077` reports policy `VerifiedAndReputableDesktop`, requested signing level `2`, validated signing level `1`, and status `0xC0E90002`. Event `3033` reports that the module did not meet Enterprise signing-level requirements. `Get-AuthenticodeSignature` reports `NotSigned`; the module SHA-256 is `770466E4FA4DB9B5054C6F828B14198DE18469C2E963213F7364BDF7C6B1B33F`.
+- This is a Code Integrity policy/signing-trust rejection. It is not evidence of an incompatible Node ABI: Node is `v24.12.0` on `win32-x64`; both Tauri CLI packages are `2.13.1`, and the platform package targets Windows x64 with `engines.node >= 10`. The native binding could not be loaded, so runtime ABI compatibility remains unverified. No matching AppLocker events were found.
+- Recommended, not applied: ask the endpoint-security administrator to review this exact upstream package and choose an approved signed distribution or a formally managed policy decision. Alternatively, use an organization-approved build host. Do not disable or locally bypass Code Integrity/Application Control.
+
+### Git repository state
+
+- Repository root is `C:/Users/kumar/OneDrive/Desktop/Orbit`, branch `master`. `git status --short` lists project files as untracked; `git ls-files` reports zero tracked paths, `.git/index` is absent, `git show-ref` has no refs, `git log` reports no commits, and `.git/config` has no remote.
+- `.git` was created at `2026-12-29 15:55:28 UTC`, about 20 seconds before `README.md` and `.gitignore`. `IMPLEMENTATION.md` explicitly lists `git init` in the initial repository/environment audit milestone. This evidence favors a newly initialized repository over lost pre-existing metadata, but cannot prove the history of the workspace before that timestamp.
+- The object database contains 226 loose dangling blobs (about 1.94 MB), but no trees, commits, tags, refs, or reflogs. A read-only hash comparison found matching blobs for 98 of 99 scanned non-generated current source/config files. These blobs preserve some file contents but do not recover a base revision, branch history, or canonical remote.
+- `.gitignore` is present and not ignored. Its rules correctly ignore generated `node_modules`, `dist`, `backend/.venv`, and `.env` paths; it does not ignore source files. The empty index/history—not `.gitignore`—explains the untracked status.
+- Recommended, not applied: confirm the canonical remote and intended base revision with the owner, then compare that history through a non-destructive, approved procedure. No files were staged, committed, reset, cleaned, or deleted.
+
+### Other native build prerequisites and remediation plan
+
+- Visual Studio 2022 Build Tools (MSVC 14.44.35207), `cl.exe`, `link.exe`, Windows SDK 10.0.26100.0 resource tools, the `x86_64-pc-windows-msvc` Rust target, and WebView2 Runtime 159.0.4402.78 are present.
+- No `candle.exe`, `light.exe`, `makensis.exe`, or `wix.exe` was found on PATH. Tauri documents MSI bundling with WiX Toolset v3 and setup-executable bundling with NSIS (https://v2.tauri.app/distribute/windows-installer/); those installer-specific tools would need an approved installation if that bundle type is selected. They are not required merely to emit a Cargo release executable.
+- Tauri CLI `2.13.1`, its Windows x64 native package `2.13.1`, and Rust Tauri crate major version 2 are aligned. Configuration checks remain blocked by the native binding policy denial.
+- After approval: obtain the approved Code Integrity route for the Rust compiler DLL and Tauri CLI binding; use the side-by-side toolchain; select an installer format and approve its required tool; confirm repository provenance; then rerun Cargo check and the chosen native build. No application, dependency, Cargo.lock, Windows policy, or Git changes were made during Task 5A investigation.
+
+## Sprint 2 Task 5B — Side-by-Side Rust Toolchain Validation
+
+- Ran `rustup toolchain install 1.101.0-x86_64-pc-windows-msvc --profile minimal`. Rustup reported Rust `1.101.0 (4fe83d837 2026-12-22)` and installed `cargo`, `rust-std`, and `rustc`; the install output also reported `(timeout reading rustc version)`.
+- During the installation command, rustup performed its built-in self-update: rustup changed from `1.28.2` to `1.29.4`. The stable default was not changed: `rustup show active-toolchain` remains `stable-x86_64-pc-windows-msvc (default)`, with default `rustc 1.93.0` and Cargo `1.93.0`.
+- Side-by-side Cargo runs and reports `cargo 1.101.0 (6b5fa4792 2026-12-16)`. Invoking `rustc +1.101.0-x86_64-pc-windows-msvc --version --verbose` and `rustup run 1.101.0-x86_64-pc-windows-msvc rustc --version` both returned exit code `-1058471934` (`0xC0E90002`) with no compiler output.
+- Code Integrity Operational events `3033` and `3077` at `2026-12-30 00:22:47–00:22:51 +05:30` identify `rustc.exe` attempting to load `%USERPROFILE%/.rustup/toolchains/1.101.0-x86_64-pc-windows-msvc/bin/rustc_driver-b695d68a1764dd57.dll`. Policy `VerifiedAndReputableDesktop` required signing level `2`; validated level was `1`; status was `0xC0E90002`. The DLL's event SHA-256 flat hash is `4B5DDEA319E46378A0964182E091FB8FB72F68F46C108661BC6FCC6850587605`. This is the enterprise Code Integrity restriction, not a Rust compile error.
+- Per the stop condition, neither `cargo check` nor `cargo build --release` was run. No Cargo compiler warnings or source errors were produced because `rustc` was blocked before startup. `Cargo.lock` remained unchanged (SHA-256 `40D3347D4006FA8522BE6BEA1E57B9D614542981E7921E972B0051539E13AA5F`). No Tauri CLI command or policy bypass was attempted.
+- Next action requires endpoint-security administrator approval for a compliant Rust toolchain/signing route. Once approved, validate Rust 1.101.0 and run Cargo checks/build; do not retry before policy resolution.
+
+## Sprint 2 Task 5 — Independent Frontend and Backend Validation
+
+- The React frontend was served by Vite at `http://127.0.0.1:1420/` and connected to an isolated FastAPI backend at `http://127.0.0.1:8000/`. Backend health returned `healthy`; the browser HUD displayed `CORE API ONLINE`, `OPERATIONS ACTIVE`, and `local_loopback`. Backend logs confirmed successful health and security-status requests from the frontend. The test used the existing loopback authentication behavior with `ORBIT_API_TOKEN` unset; no credential was entered or logged.
+- Configured API-token regression: `tests/test_security_authority.py -k token` passed (`1 passed, 7 deselected`). Frontend tests also passed (`6 passed`), covering the existing Bearer-token client behavior.
+- Frontend production build passed (`tsc` plus Vite 6.4.6); `npm audit` found `0 vulnerabilities`. Complete backend suite passed (`24 passed`); existing pytest-asyncio fixture-loop and Starlette TestClient deprecation warnings remain.
+- No Emergency Stop or Resume action was invoked in this browser check. Existing SecurityAuthority and Emergency Stop regression coverage remains unchanged. Temporary services and the isolated database were stopped/removed after verification.
+- Remaining Sprint 2 items that do not require native compilation: Git provenance still needs the owner to identify the canonical remote/base history before repository tracking can be repaired; existing test deprecation warnings and the documented missing-`Nirmala.ttc` renderer limitation are non-native maintenance items. No new application defect was found in the frontend/backend validation. Native Tauri schema/installer and Windows executable validation remain blocked until IT provides an approved Code Integrity route.
+
+## Sprint 2 Final Follow-up — Git Repository Provenance Investigation
+
+- Local `.git/config`, README, PRD, TECH, IMPLEMENTATION, AGENTS, project status, and VS Code workspace settings contain no canonical ORBIT GitHub URL. `IMPLEMENTATION.md` describes `git init`; `.git/HEAD` points to unborn `master`, matching the configured `init.defaultBranch=master`, but this does not establish a remote default branch.
+- An unauthenticated public GitHub API query returned 14 public repositories for the account associated with this workspace; none matched ORBIT or the project description. An exact public repository search for `ORBIT Personal AI Operating System` returned zero matches. `gh auth status` reports that no GitHub account is logged in, so private repositories are not visible. Public same-name search results were unrelated projects and were not treated as canonical candidates.
+- No canonical remote, intended remote default branch, or base revision is recoverable from the available local metadata or public search. Therefore a local-versus-canonical-remote structure comparison could not be performed; conflicts and missing files cannot be determined. No remote API candidate was used to overwrite or alter local files.
+- Safe recovery recommendation: preserve this workspace and its loose Git objects. Ask the owner to supply/confirm the canonical GitHub URL and intended branch or revision, with authorized access if private. After separate approval, compare against a separate read-only clone or remote tree first, then plan any tracking repair without replacing this workspace. Do not initialize, add a remote, fetch, reset, stage, or prune the existing repository as part of this investigation.
+
+## Wake-Word Activation & New GitHub Repository Preparation
+
+**Status:** Investigation and preparation only. Wake-word activation is not implemented. No microphone was opened, no model was downloaded, no dependency was installed, no repository/remote was created, and no files were staged, committed, pushed, or deleted.
+
+### Current voice implementation audit
+
+- `apps/desktop/src/hooks/useVoice.ts` uses browser `SpeechRecognition`/`webkitSpeechRecognition` only after the user presses the microphone button. It returns recognized text to the composer; `CommandView.tsx` sends it only after the user submits the form. There is no wake-word detector, automatic "Yes, I'm here" response, persistent mute state, direct `getUserMedia` capture, or explicit microphone permission/status workflow.
+- The hook does not set `SpeechRecognition.processLocally`. The Web Speech API default is `false`, allowing the browser to choose local or remote processing. Therefore the current speech-recognition path cannot guarantee that audio stays on-device, even when ORBIT's chat is set to Private/Local Only. The browser error callback also clears the listening indicator without surfacing the specific error.
+- The selected `hinglish` value currently maps to `en-IN`; Hindi maps to `hi-IN`. This is not a tested code-switching recognition configuration.
+- No `openwakeword`, `sherpa_onnx`, `pvporcupine`, `onnxruntime`, `sounddevice`, `pyaudio`, or `vosk` module is installed in the backend Python 3.13 environment.
+
+### Candidate technology assessment
+
+| Candidate | Verified fit | Constraints / unresolved items |
+|---|---|---|
+| `sherpa-onnx` — approved evaluation direction | Project documentation lists Windows x64, Python, local keyword spotting, and configurable open-vocabulary phrases. PyPI provides `2.0.4` for CPython 3.13/Windows x64; upstream maintainers confirm Apache-2.0 for the `zh-en-3M` model directory. | The unsigned native wheel's compatibility with this machine's Code Integrity policy is unverified. Model training-data provenance and Whisper ONNX model licensing still require review. Validate "Hey ORBIT"/"ORBIT", CPU/RAM, and Hindi/Hinglish ASR before adoption. |
+| `openWakeWord` | Windows uses ONNX Runtime; the pure-Python wheel declares Python `>=3.7`. It processes 16 kHz PCM in short frames and supports training custom phrase models. | Included pretrained models are English-only and CC BY-NC-SA 4.0; do not ship/use them for a commercial distribution without resolving that license. Python metadata is not proof of this workspace's end-to-end Python 3.13 compatibility. |
+| Picovoice Porcupine | Official docs list Windows/Python support, custom keyword files, and an AccessKey requirement. | Proprietary service terms, key handling, usage limits, and cost for ORBIT distribution must be confirmed before selection; not adopted. |
+
+No candidate has been installed or microphone-tested. The hardware audit shows Windows 11 x64, Intel i5-10210U (4 cores/8 logical processors), 16 GB RAM, Intel UHD integrated graphics, and an Intel microphone array/Bluetooth headset. This is adequate to evaluate a CPU wake-word model, but CPU, battery, thermal, and false-activation measurements have not been taken; local multilingual ASR may be the larger workload.
+
+### Recommended design and boundaries
+
+1. Begin with an explicitly enabled, visible foreground prototype; request microphone permission, show the selected device and current listening state, and provide a software mute that stops capture (not merely ignores detections). Keep audio in a short in-memory buffer; do not save or transmit microphone audio.
+2. Run a small local keyword spotter in a dedicated audio worker. A wake event should only open a voice session and play "Yes, I'm here." It must not create/approve a tool action. Capture the subsequent command separately, use a local ASR model verified for English, Hindi, and code-switching, and send only its text through the existing authenticated API.
+3. Keep all tool execution, Emergency Stop, exact-payload approvals, and resume authorization on the backend under `SecurityAuthority`. A completed transcript does not bypass approval. Re-arm only after the reply, with a cooldown/one-trigger-per-session guard and protection against hearing ORBIT's own TTS.
+4. Provide explicit states (muted, standby listening, activated, capturing, thinking, speaking, error), visible permission/error details, and a manual typed fallback. If local detection or local ASR is unavailable, report that state rather than silently falling back to remote transcription.
+
+In a browser, microphone access requires user permission and a secure context; page visibility/lifecycle and browser speech-service behavior make dependable background listening unsuitable as a claim. `SpeechRecognition.processLocally` is a possible browser feature in some current Chromium-based releases but remains a separate, capability-checked path with local language-pack requirements; the current code does not use it. A future Tauri system-tray app could keep an opted-in user-session process alive while its window is hidden, but that is not a Windows service and is not implemented. Native Tauri work remains blocked by Code Integrity; do not retry blocked binaries or design around that restriction.
+
+### New GitHub repository preparation
+
+- **Name:** `orbit-personal-ai`
+- **Description:** “Local-first personal AI assistant for Windows with voice interaction, private memory, optional Ollama, and approval-gated desktop automation.”
+- **Visibility recommendation:** create it as private initially, then consider public only after reviewing the exact initial source set and secret scan. No visibility choice or repository creation has been applied.
+- Existing `README.md` already documents backend/desktop setup, tests, and architecture. Before a first release, clarify API-token and `VITE_ORBIT_API_BASE` setup, local Ollama model prerequisites, the current Web Speech API privacy limitation, and that wake-word/background listening is not yet available. Do not describe the current app as always-on.
+- Existing `.gitignore` excludes `.env`, `*.key`, `*.pem`, local databases/data, generated media, `node_modules`, and build outputs. Before the first stage, consider ignoring all `.env.*` variants while explicitly retaining `.env.example`, plus certificate/keystore formats (`*.p12`, `*.pfx`, `*.p8`, `*.jks`), local secret/credential directories, logs, backups, and private user data. Keep required example configuration files trackable.
+- Desktop `package.json`, Tauri `Cargo.toml`, and `tauri.conf.json` are all at `0.2.0`. Keep these aligned; only tag `v0.2.0` after a reviewed source/secret scan and an approved release build. While pre-1.0, use patch increments for fixes (for example `0.2.1`) and minor increments for compatible features (for example `0.3.0`); do not claim native build verification while it is blocked.
+- Pre-release security checklist: review the exact staged file list; confirm `.env` files contain no real values and `.env.example` contains placeholders only; scan for tokens, keys, certificates, credential exports, database contents, conversations/memories, logs, and generated media without printing secret values; confirm `.gitignore` behavior; never put API credentials in frontend source or Vite build variables; and verify no sensitive dangling object is accidentally referenced by the proposed history. Keep the existing Git object database intact.
+
+`gh auth status --hostname github.com` currently reports no authenticated account. When authorized, the interactive web login command is `gh auth login --hostname github.com --web --git-protocol https`; complete the browser/device authorization, then verify with `gh auth status --hostname github.com`. Do not pass tokens on the command line or use `--insecure-storage`. Repository creation and any remote/staging/commit/push operation remain pending separate approval.
+
+The current read-only Git inspection shows all project paths untracked and no GitHub CLI login. The earlier provenance note recorded 226 dangling blobs; read-only checks during this follow-up returned 227 and later 230 after the status-document edits. No Git object-writing or deletion command was run; the count increase is unexplained and could not be distinguished from workspace tooling or concurrent activity. No objects were pruned. Preserve the workspace and every object until reviewed, and recheck the count before any repository operation.
+
+### Next approved implementation sequence
+
+1. Choose the wake-word engine and approve its dependency/model license and distribution terms; choose or separately approve a local ASR model for English, Hindi, and Hinglish.
+2. Implement an opt-in foreground prototype with permission, status, mute, local wake detection, command capture, and no silent remote fallback.
+3. Add lifecycle/privacy regressions (wake word alone never submits a command; mute stops capture; one activation per cooldown; microphone denial is visible; only authenticated transcript text reaches the backend; SecurityAuthority/approval checks still gate sensitive actions).
+4. Measure CPU, memory, false accepts/rejects, Hindi/Hinglish recognition, and audio-device behavior on the actual machine before enabling standby listening by default.
+5. Consider tray/start-on-login behavior only after the native build route is approved; do not begin Sprint 3 or claim background readiness beforehand.
+
+Research references: [sherpa-onnx keyword spotting](https://k2-fsa.github.io/sherpa/onnx/kws/), [sherpa-onnx PyPI](https://pypi.org/project/sherpa-onnx/), [openWakeWord PyPI](https://pypi.org/project/openwakeword/), [Porcupine Python quick start](https://picovoice.ai/docs/quick-start/porcupine-python/), [MDN on-device SpeechRecognition](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition/processLocally), [MDN microphone permissions](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia), [Tauri system tray](https://v2.tauri.app/learn/system-tray/), and [GitHub CLI authentication](https://cli.github.com/manual/gh_auth_login).
+
+## Wake-Word Phase 2 — Dependency and Model Preparation
+
+**Status:** Approved direction, preparation only. No package was installed, no model was downloaded, no microphone was opened, no Windows policy was changed, and no Git operation or native Tauri integration was performed.
+
+### Refined dependency proposal (not installed)
+
+PyPI metadata for `sherpa-onnx==2.0.4` declares `sherpa-onnx-core==2.0.4` as a required dependency. Do not list the core as a second direct dependency. `sounddevice` declares `cffi` as a dependency; `cffi` in turn requires `pycparser`. Keep both transitive in the direct manifest, but pin and hash them in the generated lock. NumPy remains direct because ORBIT will import/use it for PCM arrays and model input.
+
+| Direct requirement | Exact Windows CPython 3.13 x64 wheel | Size | SHA-256 | License |
+|---|---|---:|---|---|
+| `sherpa-onnx==2.0.4` | `sherpa_onnx-2.0.4-cp313-cp313-win_amd64.whl` | 2.71 MB | `b2ebde323122c5fc999fc12c86c928366345821b919055b6b46e5d172fea17c8` | Apache-2.0 |
+| `sounddevice==0.5.6` | `sounddevice-0.5.6-py3-none-any.whl` | 0.03 MB | `de099612311ad81e55d31ccbd83f43ea6bf4d87b48f9b6ea55a1fbcde0eee4e0` | MIT |
+| `numpy==2.2.6` | `numpy-2.2.6-cp313-cp313-win_amd64.whl` | 12.03 MB | `b0544343a702fa80c95ad5d3d608ea3599dd54d4632df855e4c8d24eb6ecfa1c` | BSD-3-Clause |
+
+NumPy `2.2.6` is the conservative recommendation instead of selecting `2.6.0` just because it is newer: NumPy's release notes explicitly support Python 3.10–3.13, and PyPI provides the exact CPython 3.13 Windows x64 wheel above. This establishes package/platform compatibility, **not an ORBIT sherpa integration test**. The backend `.venv` is Python 3.13.14 and currently has none of the proposed voice packages installed. Since installation is not authorized, no candidate has been runtime-tested in this environment; the first approved install must include an import/audio-array/sherpa smoke test before implementation relies on the pin.
+
+Transitive packages for the lock:
+
+| Transitive requirement | Exact wheel | SHA-256 | Reason |
+|---|---|---|---|
+| `sherpa-onnx-core==2.0.4` | `sherpa_onnx_core-2.0.4-py3-none-win_amd64.whl` | `c4ae7a06bedc35b52f1278c2dbddd5d33758ae0573a11357bcf87577c8502574` | Exact dependency of sherpa-onnx; platform wheel contains native code. |
+| `cffi==2.1.1` | `cffi-2.1.1-cp313-cp313-win_amd64.whl` | `1aa5645c30469b09530c4ebca77ebf8f17618293c58f8549cb1a543a50236e7d` | Required by sounddevice; do not make a direct application requirement. |
+| `pycparser==3.12` | `pycparser-3.12-py3-none-any.whl` | `a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e` | Required by CFFI; do not make a direct application requirement. |
+
+**Native binaries and Code Integrity:** the sherpa wrapper wheel is CPython-specific and includes a native `.pyd`; the `sherpa-onnx-core` wheel has the `py3-none-win_amd64` tag but is still a native Windows x64 payload. NumPy and CFFI also include compiled extensions. The `sounddevice` wheel is tagged pure Python, but its Windows installation bundles `libportaudio64bit.dll` and `libportaudio64bit-asio.dll`; the default is the non-ASIO DLL. The ASIO-enabled binary's licensing clarification is still open in [sounddevice issue #642](https://github.com/spatialaudio/python-sounddevice/issues/642), so do not enable ASIO or redistribute that binary without resolution. All native modules/DLLs are subject to Windows Code Integrity at load time. Their Authenticode signatures, complete dependency DLL inventory, and acceptance under `VerifiedAndReputableDesktop` have **not** been checked. Prior Code Integrity restrictions make sherpa the highest known risk; PortAudio, NumPy, and CFFI are additional unverified native-load risks. Do not load or retry them on this machine, move/copy them, or alter policy. Use only an IT-approved signed distribution or approved build machine, then record hashes, signatures, and Code Integrity event results there. No separate `onnxruntime` package is proposed: the pinned sherpa core supplies its native inference implementation.
+
+### Reproducible lockfile proposal (not created)
+
+There is no Python lockfile in the repository; `backend/requirements.txt` is the existing pinned manifest and `apps/desktop/src-tauri/Cargo.lock` is the existing Rust lockfile. Do not edit either for this preparation. After separate install approval, create a platform-specific `backend/voice-requirements-win-py313.lock` containing exactly the three direct pins and three transitive pins below. The hashes are from PyPI release metadata and target the named Windows CPython 3.13 wheels:
+
+```text
+sherpa-onnx==2.0.4 \
+    --hash=sha256:b2ebde323122c5fc999fc12c86c928366345821b919055b6b46e5d172fea17c8
+sherpa-onnx-core==2.0.4 \
+    --hash=sha256:c4ae7a06bedc35b52f1278c2dbddd5d33758ae0573a11357bcf87577c8502574
+sounddevice==0.5.6 \
+    --hash=sha256:de099612311ad81e55d31ccbd83f43ea6bf4d87b48f9b6ea55a1fbcde0eee4e0
+numpy==2.2.6 \
+    --hash=sha256:b0544343a702fa80c95ad5d3d608ea3599dd54d4632df855e4c8d24eb6ecfa1c
+cffi==2.1.1 \
+    --hash=sha256:1aa5645c30469b09530c4ebca77ebf8f17618293c58f8549cb1a543a50236e7d
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+```
+
+Install only after approval with `pip --require-hashes --only-binary=:all: -r backend/voice-requirements-win-py313.lock`; fail rather than build from source or resolve a different wheel. Keep the environment target documented and record the lock-generation tool/version. These hashes are proposed lock inputs, not evidence that any wheel was downloaded or executed.
+
+The proposed six-wheel set is about **32.51 MB** compressed. Together with the two model archives (about **142.18 MB**) and selected runtime models (about **107 MB**), staging needs at least **282 MB**, excluding installed copies, PortAudio extraction, and caches. Keep the 600 MB preparation reserve and measure the actual installed footprint only after authorization.
+
+### Exact model artifacts and sizing
+
+| Use | Source and exact runtime files | License / size |
+|---|---|---|
+| Wake detection | [Official KWS release archive](https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2). Start with `encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx`, `decoder-epoch-13-avg-2-chunk-16-left-64.onnx`, `joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx`, `tokens.txt`, and `en.phone`; generate a local keyword file for `HEY_ORBIT` and `ORBIT` with `sherpa-onnx-cli text2token`. | Apache-2.0 is declared on the author's [ModelScope card](https://www.modelscope.cn/models/pkufool/icefall-kws-zipformer-zh-en-3M-2025-12-20); a sherpa-onnx collaborator confirmed it covers the **whole model directory**, including associated files, in [issue #3802](https://github.com/k2-fsa/sherpa-onnx/issues/3802). The archive is 31.36 MB; full extraction about 38 MB; selected INT8 runtime files/lexicon about 8.45 MB. Training-data provenance is still not disclosed by the model card or issue; do not assume GigaSpeech or any other corpus. |
+| Command recognition | [Official Whisper tiny multilingual archive](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2), also mirrored at [Hugging Face](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny). Use `tiny-encoder.int8.onnx`, `tiny-decoder.int8.onnx`, and `tiny-tokens.txt` (do not use `tiny.en`, which is English-only). | OpenAI's upstream project declares MIT; its [model card](https://github.com/openai/whisper/blob/main/model-card.md) says training used 680,000 hours of audio/transcripts collected from the internet, but does not publish an item-level corpus/source-rights inventory. The sherpa-converted Hugging Face model has no license metadata. Preserve the upstream notice, but treat the converted ONNX artifact's redistribution grant as unverified until documented by its publisher. Archive is 110.82 MB; selected INT8 files about 98.81 MB. Hindi is in multilingual scope; Hinglish accuracy is unverified. |
+
+The two model archives total **142.18 MB** compressed; selected runtime model files total about **107 MB**. The proposed Python wheel set totals about **32.51 MB** compressed. Archives + selected model files + wheels therefore need at least **282 MB** before installed/unpacked package copies, PortAudio, and caches. Reserve **600 MB** for preparation and benchmarking; actual installed footprint must be measured. Delete unused FP32 variants and test WAVs from runtime staging after their checksums/licenses are recorded.
+
+**Rights assessment:** The KWS model has an Apache-2.0 declaration from its author and an explicit upstream collaborator confirmation that it covers the model directory; training corpus and data-rights provenance remain undisclosed. Whisper's upstream project is MIT, but its documented training description is broad internet-collected data with no item-level sources/rights list, and the converted ONNX repository has no license metadata. These distinctions matter most before public redistribution or commercial packaging; retain notices and obtain artifact-specific confirmation before bundling. Package licenses: sherpa-onnx/core Apache-2.0, sounddevice MIT, PortAudio MIT, NumPy BSD-3-Clause, CFFI MIT, and pycparser BSD-3-Clause.
+
+### Microphone and local TTS selection
+
+- **Capture candidate:** `sounddevice==0.5.6` with PortAudio, requesting mono PCM at 16 kHz. The current sherpa examples use sounddevice-style input streams; use a bounded callback/queue and fail visibly if the endpoint cannot provide or be converted to the model rate. Capture must open only after an explicit authenticated user action and OS permission. Muting closes the input stream and discards buffered frames.
+- **TTS candidate:** reuse the existing `window.speechSynthesis` path in `apps/desktop/src/hooks/useVoice.ts` for the fixed confirmation “Yes, I'm here.” No new TTS dependency or model. Verify an installed Windows voice is available and local; if not, report TTS unavailable rather than calling a cloud service. The browser/WebView voice inventory has not been checked.
+
+### Independent module and event design
+
+Proposed Python package boundary: `backend/app/voice/` with `contracts.py`, `service.py`, `state_manager.py`, `microphone_capture.py`, `wake_word_detector.py`, `command_recorder.py`, and `local_speech_recognizer.py`. Use Python `Protocol` interfaces, an `Enum` for state, immutable typed event records, and an async event queue. A future host adapter may be a Tauri sidecar; no native integration is part of this phase.
+
+- `MicrophoneCapture.open(config) -> AsyncIterator[PcmFrame]`, `close()`: owns the selected device and emits ephemeral mono frames only to local consumers.
+- `WakeWordDetector.process(frame) -> WakeMatch | None`, `reset()`: consumes frames only in `STANDBY`; emits a match with phrase, score, and monotonic timestamp; has no API, tool, approval, or chat dependency.
+- `CommandRecorder.start()`, `feed(frame)`, `finish() -> EphemeralAudio`: starts only after wake confirmation; initially ends after local RMS/silence hangover or a hard duration cap (no extra VAD model/dependency); does not write recordings to disk.
+- `LocalSpeechRecognizer.transcribe(audio, language_hint) -> TranscriptResult`: runs multilingual Whisper locally, returns text/language/confidence, and releases audio buffers after transcription.
+- `VoiceStateManager.transition(event) -> VoiceState`: enforces legal transitions, one activation per session, a cooldown, and a fail-closed `ERROR`.
+- `VoiceService.enable()`, `mute()`, `disable()`, `status()`, `events()`: orchestrates the modules and exposes only status, wake, transcript, and error events. It has no chat/tool execution capability and never serializes PCM.
+
+Typed UI events: `StateChanged(state, reason_code)`, `MicrophoneStatus(permission, device_label, muted)`, `WakeDetected(phrase, score, session_id)`, `CommandReady(transcript, language, confidence, session_id)`, and `VoiceError(code, safe_message, recoverable)`. No event contains audio samples or filesystem paths. On `CommandReady` only, the desktop calls the existing authenticated `orbitApi.sendChat`; voice defaults to local/private routing. The backend remains responsible for Emergency Stop, SecurityAuthority, and exact-resource approvals; Resume remains an explicit existing UI workflow.
+
+States and primary transitions: `DISABLED` (startup/default, no capture) → user enables/permission granted → `STANDBY` → one valid wake → `WAKE_DETECTED` → confirmation ends → `LISTENING` → utterance ends → `PROCESSING` (local ASR, then authenticated text chat) → `SPEAKING` → flush TTS echo/cooldown → `STANDBY`. Any permission/device/model/ASR/API failure enters `ERROR`, stops capture, and displays a specific message; retry requires user action. A globally visible latched mute immediately closes capture and returns to `DISABLED`. Ignore detections outside `STANDBY`, pause/ignore KWS during TTS, drain buffered audio before re-arming, and begin with a 3-second post-response cooldown subject to false-trigger tests.
+
+### Implementation order after approval
+
+1. Define typed contracts/events and implement `VoiceStateManager` first; test legal/illegal transitions, cooldown, one activation, mute, and fail-closed errors without audio.
+2. Implement `MicrophoneCapture` behind an injectable capture protocol and `VoiceService` orchestration; require an explicit enable action, close the stream on mute/disable/error, and test with fake frame sources.
+3. Implement `WakeWordDetector` as a local sherpa adapter consuming frames only in standby. A detected phrase may emit `WakeDetected` only; tests must prove it cannot call chat, tools, or SecurityAuthority operations.
+4. Implement bounded `CommandRecorder` using local silence endpointing, with no disk persistence; test duration, silence, buffer disposal, and no repeated activation.
+5. Add `LocalSpeechRecognizer` with separate English, Hindi, and Hinglish corpora/tests; measure latency and transcription quality before connecting transcripts to the existing authenticated chat client.
+6. Add the host/UI event bridge for status, permission errors, and persistent mute. Send only completed transcript text; preserve the backend's SecurityAuthority, Emergency Stop, and approval enforcement. Keep transport behind an adapter so browser testing does not claim native background capability.
+7. Only on an IT-approved machine, run microphone, false-trigger, CPU/RAM, Code Integrity, and complete security regression checks; no always-on/background claim until those pass.
+
+### Benchmark and acceptance procedure
+
+1. On the i5-10210U, record a 10-minute no-capture baseline, then a 30-minute KWS-only standby run with one inference thread. Sample Windows total CPU and voice-process CPU, private working set/RSS, and process CPU time once per second; report mean and p95. Proposed standby target: **≤5% total CPU average**; this is a target, not a measured result. Record KWS-only RSS rather than claiming a value from model file sizes.
+2. Separately time local ASR on labelled English, Hindi, and Hinglish utterances; report real-time factor (inference seconds/audio seconds), transcription error, peak RSS, and startup delay. Repeat with Ollama idle and active to expose CPU contention; do not put Whisper ASR in the standby loop.
+3. Measure wake latency and false accepts with at least 100 positive examples per phrase across speakers/distances/noise, plus at least two hours of negative room audio. Report misses, false accepts/hour, latency p50/p95, and threshold per phrase. Use recordings only for the test, keep them local, and delete them after review.
+4. Verify mute closes the capture stream, permission denial is visible, no audio is written/logged/transmitted, and only transcript text reaches the existing API. Test Emergency Stop and approval flows with the existing backend regression tests; never approve or execute a real sensitive action in these tests.
+
+No performance, microphone, Code Integrity, or model-runtime test was run in this preparation phase. Native sherpa and PortAudio artifacts remain unverified under the enforced Windows policy. Do not install or download until the user separately approves it and IT provides an approved execution route.
+
+Phase 2 references: [sherpa-onnx PyPI metadata](https://pypi.org/pypi/sherpa-onnx/2.0.4/json), [sherpa-onnx-core PyPI metadata](https://pypi.org/pypi/sherpa-onnx-core/2.0.4/json), [sounddevice PyPI metadata](https://pypi.org/pypi/sounddevice/0.5.6/json), [NumPy 2.2.6 release notes](https://numpy.org/doc/stable/release/2.2.6-notes.html), [CFFI PyPI metadata](https://pypi.org/pypi/cffi/2.1.1/json), [pycparser PyPI metadata](https://pypi.org/pypi/pycparser/3.12/json), [sherpa-onnx KWS model details](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/), [sherpa Whisper model export/variants](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/whisper/export-onnx.html), [Whisper training/model card](https://github.com/openai/whisper/blob/main/model-card.md), [sherpa Code Integrity report](https://github.com/k2-fsa/sherpa-onnx/issues/4011), [KWS license clarification](https://github.com/k2-fsa/sherpa-onnx/issues/3802), [sounddevice Windows DLL details](https://python-sounddevice.readthedocs.io/en/0.5.6/installation.html), [PortAudio binaries](https://github.com/spatialaudio/portaudio-binaries), [ASIO binary license question](https://github.com/spatialaudio/python-sounddevice/issues/642), and [OpenAI Whisper MIT license](https://github.com/openai/whisper/blob/main/LICENSE).

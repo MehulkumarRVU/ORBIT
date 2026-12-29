@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    background-color: #050a14;
+    background-image:
+      radial-gradient(circle at 18% 12%, rgba(34, 211, 238, 0.08), transparent 36%),
+      radial-gradient(circle at 86% 84%, rgba(59, 130, 246, 0.08), transparent 38%);
+  }
+}
+
+.hud-panel {
+  background: rgba(11, 19, 36, 0.82);
+  border: 1px solid rgba(56, 189, 248, 0.16);
+  backdrop-filter: blur(12px);
+}
+
+.hud-card {
+  background: rgba(15, 26, 48, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.14);
+}
+
+.hud-grid {
+  background-image:
+    linear-gradient(rgba(56, 189, 248, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.03) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.22);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.42);
+}

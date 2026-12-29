@@ -1,0 +1,254 @@
+export type NavSection =
+  | "command"
+  | "memory"
+  | "agents"
+  | "email"
+  | "freelance"
+  | "social"
+  | "video"
+  | "settings";
+
+export type OrbState = "idle" | "listening" | "thinking" | "speaking";
+
+export interface HealthResponse {
+  status: string;
+  service: string;
+  version: string;
+  database: string;
+  ollama_available: boolean;
+  ollama_models: string[];
+  cloud_configured: boolean;
+  ffmpeg_available: boolean;
+}
+
+export interface SecurityStatus {
+  mode: "active" | "emergency_stopped" | string;
+  reason: string;
+  triggered_by: string;
+  triggered_at: string | null;
+  resumed_at: string | null;
+  auth_mode: "local_loopback" | "token_required" | string;
+  pending_approvals: number;
+  active_policies: number;
+}
+
+export interface EmergencyStopResult {
+  mode: string;
+  reason: string;
+  cancelled_agent_tasks: number;
+  cancelled_approvals: number;
+  triggered_at: string | null;
+  audit_log_id: string;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  action_type: string;
+  zone: string;
+  resource_summary: string;
+  payload_json: string;
+  action_hash: string;
+  status: string;
+  requested_by: string;
+  decision_note: string;
+  created_at: string;
+  decided_at: string | null;
+  consumed_at: string | null;
+  expires_at: string;
+}
+
+export interface ApprovalRequestInput {
+  action_type: string;
+  resource_summary: string;
+  payload: Record<string, unknown>;
+  ttl_minutes?: number;
+}
+
+export interface SystemStats {
+  os: string;
+  cpu_percent: number;
+  cpu_cores: number;
+  ram_total_gb: number;
+  ram_used_gb: number;
+  ram_percent: number;
+  disk_total_gb: number;
+  disk_free_gb: number;
+  disk_percent: number;
+  uptime_seconds: number;
+}
+
+export interface MessageOut {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface ConversationOut {
+  id: string;
+  title: string;
+  language: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface ConversationDetailOut {
+  id: string;
+  title: string;
+  language: string;
+  created_at: string;
+  updated_at: string;
+  messages: MessageOut[];
+}
+
+export interface ChatResponse {
+  conversation_id: string;
+  user_message: MessageOut;
+  assistant_message: MessageOut;
+  provider_used: string;
+  model_used: string;
+  fallback_used: boolean;
+  latency_ms: number;
+  memories_used: number;
+}
+
+export interface ProviderInfo {
+  name: string;
+  kind: "local" | "cloud";
+  available: boolean;
+  models: string[];
+  default_model: string;
+  details: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  memory_type: string;
+  content: string;
+  tags: string;
+  importance: number;
+  is_private: boolean;
+  created_at: string;
+  expires_at: string | null;
+}
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  category: string;
+  requires_approval: boolean;
+  parameters: Record<string, string>;
+}
+
+export interface ToolExecution {
+  id: string;
+  tool_name: string;
+  input_json: string;
+  output_json: string;
+  approval_status: string;
+  execution_status: string;
+  created_at: string;
+}
+
+export interface AgentTask {
+  id: string;
+  objective: string;
+  status: string;
+  steps_json: string;
+  result_summary: string;
+  requires_approval: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EmailDraft {
+  id: string;
+  to_address: string;
+  subject: string;
+  body: string;
+  tone: string;
+  category: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FreelanceLead {
+  id: string;
+  client_name: string;
+  company: string;
+  contact_email: string;
+  source: string;
+  project_title: string;
+  budget_inr: number;
+  status: string;
+  score: number;
+  notes: string;
+  proposal_text: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncomeEntry {
+  id: string;
+  source: string;
+  description: string;
+  amount_inr: number;
+  status: string;
+  recorded_at: string;
+}
+
+export interface SocialAccount {
+  id: string;
+  platform: string;
+  handle: string;
+  display_name: string;
+  connection_status: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface SocialPost {
+  id: string;
+  platform: string;
+  title: string;
+  content: string;
+  hashtags: string;
+  scheduled_for: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VideoProject {
+  id: string;
+  title: string;
+  topic: string;
+  platform: string;
+  duration_seconds: number;
+  language: string;
+  script_text: string;
+  scenes_json: string;
+  status: string;
+  output_path: string;
+  render_log: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PairedDevice {
+  id: string;
+  device_name: string;
+  platform: string;
+  pairing_code: string;
+  token_preview: string;
+  permissions: string;
+  is_active: boolean;
+  created_at: string;
+  last_seen_at: string | null;
+}
