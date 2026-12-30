@@ -23,6 +23,7 @@ import type {
   ToolSpec,
   VideoProject,
 } from "../types/orbit";
+import type { ScreenCaptureReceipt } from "./screenCapture";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8000/api/v1";
 export const API_BASE = (import.meta.env.VITE_ORBIT_API_BASE?.trim() || DEFAULT_API_BASE).replace(/\/+$/, "");
@@ -157,6 +158,13 @@ export const orbitApi = {
     is_private?: boolean;
   }, signal?: AbortSignal) =>
     request<ChatResponse>("/chat", { method: "POST", body: JSON.stringify(payload), signal }),
+  captureScreen: (image: Blob, signal?: AbortSignal) =>
+    request<ScreenCaptureReceipt>("/screen/capture", {
+      method: "POST",
+      headers: { "Content-Type": "image/jpeg" },
+      body: image,
+      signal,
+    }),
   listConversations: () => request<ConversationOut[]>("/conversations"),
   getConversation: (id: string) => request<ConversationDetailOut>(`/conversations/${id}`),
   deleteConversation: (id: string) => request(`/conversations/${id}`, { method: "DELETE" }),

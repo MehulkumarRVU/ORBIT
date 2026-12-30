@@ -55,6 +55,7 @@ GREEN_ZONE_ACTIONS: frozenset[str] = frozenset(
         "memory_read",
         "memory_write",
         "chat",
+        "screen_capture",
         "email_draft",
         "social_draft",
         "video_render",

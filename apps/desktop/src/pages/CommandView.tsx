@@ -12,6 +12,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { OrbitOrb } from "../components/OrbitOrb";
+import { ScreenCaptureControl } from "../components/ScreenCaptureControl";
 import { useVoice } from "../hooks/useVoice";
 import { orbitApi } from "../services/api";
 import type { ChatLanguage, ChatLanguagePreference, ConversationOut, HealthResponse, MessageOut, OrbState } from "../types/orbit";
@@ -273,6 +274,8 @@ export function CommandView({ health, online }: CommandViewProps) {
             </button>
           </div>
         </div>
+
+        <ScreenCaptureControl />
 
         {/* Messages Area */}
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-6 py-5 space-y-4 hud-grid">

@@ -196,18 +196,24 @@ P1.3 is complete. P1.4 was completed under separate authorization and is recorde
 
 P1.4 is complete after the final regression pass. Stop here pending approval; P2 has not begun.
 
-### P2.1 — Screen Intelligence (audit only)
+### P2.1 — Screen Intelligence
 
-**Implementation status:** Audit and architecture/security proposal complete; screen intelligence remains **NOT IMPLEMENTED**. No application source code, dependencies, models, native permissions, or database schemas were changed for this audit. P2 implementation has not started.
+#### P2.1 audit
 
-- Inspected the actual Tauri host/capability, desktop API, local/cloud provider implementations, conversation/memory persistence, tool allowlist, agent orchestration, SecurityAuthority, Emergency Stop, and test suites. No screenshot capture, OCR, image payload, or vision endpoint exists.
-- Live Ollama check: version `0.40.26`; models `qwen2.5-coder:latest` and `qwen2.5-coder:7b`; no vision model installed. A harmless text-only generation smoke response succeeded in about 40 seconds. Image inference, GPU offload, and vision quality were not tested.
-- Created `docs/audits/P2_1_SCREEN_INTELLIGENCE_AUDIT.md`, `P2_1_SCREEN_INTELLIGENCE_ARCHITECTURE.md`, and `P2_1_SCREEN_INTELLIGENCE_SECURITY_REVIEW.md`. Updated README and TECH to label this capability NOT IMPLEMENTED.
-- Proposed first path is one explicit OS-picker capture, local-only ephemeral inference, no image/visual summary persistence, no agent/tool execution, Emergency Stop checks, and no cloud fallback. Cloud vision remains disabled in the proposal’s first implementation.
-- **Model/runtime limits:** observed Ollama `0.40.26` is numerically above the registry-listed minimums for Gemma 3 and Qwen2.5-VL, but no image model has been pulled or tested. Candidate download sizes do not establish RAM needs or speed. Compare Qwen2.5-VL 3B and Moondream 1.8B on representative screen text before selecting.
-- **Verification:** source searches and focused repository inspection completed; official Ollama and Screen Capture API documentation checked. No application test was run because application source was not changed. No model/dependency was installed or downloaded. Existing Code Integrity restrictions were not bypassed.
+The source-level architecture, threat model, and model inventory are recorded in the P2.1 audit, architecture, and security review documents. No OCR, image reasoning, vision model, provider route, or agent integration is implemented.
 
-P2.1 remains an audit/proposal only. Stop and wait for explicit approval before implementation.
+#### P2.1.1 — Capture Foundation
+
+**Implementation status:** One-shot capture foundation implemented. Packaged WebView2 and physical capture acceptance tests remain outstanding. P2.1.2 is not started.
+
+- Added an explicit Capture Screen control that calls the WebView display picker from the click path, reads one frame only, resizes to at most 1920×1080, sends one JPEG to the local backend, and stops tracks. The visible status and privacy disclosure say the backend validates and discards the image without analysis.
+- Added authenticated `POST /api/v1/screen/capture` with a 2 MiB request limit, JPEG MIME/framing and dimension checks, SecurityAuthority authorization, Emergency Stop checks before and after input handling, and safe metadata-only auditing. The endpoint has no database image storage, memory integration, AI provider call, cloud route, or tool/agent connection.
+- No Tauri plugin, native dependency, Python package, model, database schema, or Tauri capability was added. This keeps the current `core:default` capability and avoids an unverified native Code Integrity path.
+- Cancellation aborts client transfer; active streams are stopped in cleanup paths. The operating system/WebView picker cannot be programmatically closed after it opens, so the UI asks the user to close the picker to complete cancellation. Memory clearing is best-effort and is not secure zeroization.
+- **Verification:** results for backend, desktop, TypeScript, and production build are recorded in `docs/audits/P2_1_1_CAPTURE_IMPLEMENTATION.md`. Unit tests do not prove the real packaged WebView2 picker, OS consent surface, multi-monitor/DPI behavior, or physical capture.
+- **Limitations:** Backend checks JPEG marker/scan framing and dimensions, but does not decode compressed pixel data. There is no OCR or visual understanding. The selected screen contents are sensitive; avoid capturing secrets. A screenshot cannot authorize or invoke desktop automation.
+
+P2.1.1 is complete at the automated foundation level only. Stop here pending explicit approval before P2.1.2 — Local Vision Integration.
 
 ## Voice and Wake-Word Audit — Prior Preparation Record
 

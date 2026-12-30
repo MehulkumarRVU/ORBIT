@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
-from app.api.v1 import chat, health, hubs, memory, security, tools_and_agents
+from app.api.v1 import chat, health, hubs, memory, screen, security, tools_and_agents
 from app.core.config import get_settings
 from app.core.database import init_db
 from app.core.logging import logger
@@ -65,6 +65,7 @@ def create_app() -> FastAPI:
     application.include_router(security.router, prefix="/api/v1", tags=["security"])
     application.include_router(chat.router, prefix="/api/v1", tags=["chat"])
     application.include_router(memory.router, prefix="/api/v1", tags=["memory"])
+    application.include_router(screen.router, prefix="/api/v1", tags=["screen-capture"])
     application.include_router(tools_and_agents.router, prefix="/api/v1", tags=["tools-and-agents"])
     application.include_router(hubs.router, prefix="/api/v1", tags=["productivity-hubs"])
 

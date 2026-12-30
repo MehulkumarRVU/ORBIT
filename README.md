@@ -79,7 +79,9 @@ ORBIT saves conversational memory only when the user explicitly asks it to remem
 
 ## Screen intelligence
 
-Screen capture and screenshot understanding are **not implemented**. The desktop does not currently request screen-sharing permission, capture screenshots, or send images to an AI provider. P2.1 is in audit/planning only; proposed functionality must remain user-triggered, single-frame, local-first, and read-only. See the [P2.1 audit](docs/audits/P2_1_SCREEN_INTELLIGENCE_AUDIT.md), [architecture proposal](docs/audits/P2_1_SCREEN_INTELLIGENCE_ARCHITECTURE.md), and [security review](docs/audits/P2_1_SCREEN_INTELLIGENCE_SECURITY_REVIEW.md).
+P2.1.1 adds an explicitly user-triggered, one-shot screen/window capture through the WebView display picker. ORBIT reads one frame, resizes and encodes it as a JPEG, sends it to the authenticated local backend for bounded structural validation, then discards it. The backend records only safe capture metadata in the existing SecurityAuthority audit. It does not analyze the frame, save it to SQLite or memory, send it to a cloud provider, or authorize desktop actions. See the [capture implementation review](docs/audits/P2_1_1_CAPTURE_IMPLEMENTATION.md) and the preceding [P2.1 audit](docs/audits/P2_1_SCREEN_INTELLIGENCE_AUDIT.md), [architecture proposal](docs/audits/P2_1_SCREEN_INTELLIGENCE_ARCHITECTURE.md), and [security review](docs/audits/P2_1_SCREEN_INTELLIGENCE_SECURITY_REVIEW.md).
+
+The packaged Windows WebView2 picker, physical screen/window capture, and cancel behavior have not yet been verified on hardware. The browser capture API may be unavailable in some WebViews; ORBIT reports the failure and does not fall back to silent or continuous capture. No OCR or image reasoning is included.
 
 ## Documentation
 
