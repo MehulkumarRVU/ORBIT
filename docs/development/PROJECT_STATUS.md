@@ -2,7 +2,7 @@
 
 **Current Sprint:** Sprint 2 — Integration, Safety & Real-World Validation
 
-**Status:** Sprint 2 Task 5 native Windows build remains blocked pending IT/Security review: Code Integrity blocks the Rust 1.101.0 compiler driver and Tauri CLI native binding. Browser/frontend/backend validation passed independently. Git provenance investigation found an empty local repository with no canonical remote identified; private GitHub repositories could not be checked because GitHub CLI is unauthenticated. Wake-word activation remains unimplemented and under investigation; no microphone capture or wake-word dependencies were added. No security bypasses, policy modifications, Git history changes, commits, or pushes.
+**Current status (2026-12-31):** P2.2.4.5 Durable Execution Foundation is pushed to `origin/main` at `2644a2a53b59424d0aa950d017181537a5373d47`. P2.2.4.5.1 independent verification is documented below with a **CONDITIONAL APPROVAL** recommendation due to remaining crash-boundary regression coverage gaps; no source changes were made during that review. Separately, native Windows/Tauri build validation remains blocked pending an approved Code Integrity route, and local wake-word/ASR plus packaged WebView2 capture acceptance remain outstanding. Historical repository-provenance notes below predate the canonical GitHub remote being established and are superseded for current Git state by the verification record at the end of this document.
 
 ## Completed Milestones
 
@@ -514,5 +514,16 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 - Verification: backend **142 passed** (`python -m pytest -p no:cacheprovider -q`); desktop **18 passed across 3 files** (`npm.cmd test`); TypeScript check and production build passed (`npm.cmd run build`); `git diff --check` passed. Tests used disposable SQLite files; no production DB or live external action was exercised.
 - Report: `docs/audits/P2_2_4_5_DURABLE_EXECUTION_FOUNDATION.md`. README and TECH describe checkpoint/recovery semantics and the uncertainty boundary.
 - Known limits: synchronous Python/OS/provider operations cannot be forcibly rolled back; unresolved external effects fail closed. Legacy executions without valid checkpoint history are not resumed. Durable human approval waiting and delegation remain absent. Only the documented single-process SQLite worker scope is supported.
-- Existing uncommitted P2.2.4.3.1 work was preserved. No files were staged, committed, or pushed.
-- **Next gate:** review this foundation before authorizing any child-agent delegation work. P2.2.4.5 does not enable delegation.
+- The implementation and accumulated P2.2.4.3.1/P2.2.4.4 design documents were committed and pushed to `origin/main` as `2644a2a` (`feat: add durable agent execution foundation`). The worktree was clean after the push.
+- **Next gate:** independent verification of this foundation; this milestone does not enable delegation.
+
+## P2.2.4.5.1 — Independent verification and final reliability gate
+
+**Status:** Review completed against fetched `origin/main` revision `2644a2a53b59424d0aa950d017181537a5373d47`. Recommendation: **CONDITIONAL APPROVAL**. No Critical or High implementation defect was confirmed. The report identifies Medium test-coverage gaps around injected crash boundaries and malformed/tampered checkpoint data; close those with focused disposable-database tests before treating the reliability gate as fully closed.
+
+- Backend suite: `python -m pytest -p no:cacheprovider --basetemp=.pytest-p2-2-4-5-1 -q` — **142 passed**. A first run with pytest’s default temp directory failed during setup because Windows denied access (24 passed, 118 setup errors); the writable in-repository temp rerun completed successfully.
+- Desktop suite: `npm.cmd test` — **18 passed across 3 files** after the sandboxed esbuild attempt was denied parent-directory access.
+- TypeScript and production build: `npm.cmd run build` — passed (`tsc` and Vite; 1,590 modules transformed).
+- Migration/concurrency evidence: the full backend run includes disposable legacy-schema migration tests (including repeated `init_db` calls and preservation checks), 250-row bounded recovery, concurrent recovery/claiming, lease rollback, duplicate resume, and the real worker/orchestrator checkpoint-resume test.
+- Known verification limits: no physical Windows/Tauri/WebView2 run, no production database, no live external side effects, and no guarantee for multiple worker processes. The implementation intentionally fails closed when a dispatch may have happened but its completion checkpoint is absent.
+- Detailed evidence, findings, and conditions are in `docs/audits/P2_2_4_5_1_INDEPENDENT_VERIFICATION.md`.
