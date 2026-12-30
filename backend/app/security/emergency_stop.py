@@ -5,9 +5,18 @@ import re
 from datetime import datetime, timezone
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.entities import AgentTask, ApprovalRequest, SystemControlState, ToolExecution
+from app.models.entities import (
+    AgentExecution,
+    AgentTask,
+    ApprovalRequest,
+    BackgroundJob,
+    BackgroundJobEvent,
+    SystemControlState,
+    ToolExecution,
+)
 from app.security.zones import sanitize_sensitive_text
 
 GLOBAL_STATE_ID = "global"
@@ -31,7 +40,15 @@ def ensure_control_state(db: Session) -> SystemControlState:
     if state is None:
         state = SystemControlState(id=GLOBAL_STATE_ID, mode="active", reason="", triggered_by="")
         db.add(state)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # Two first-use requests can race to create the singleton. Keep the
+            # winner and continue from the persisted row instead of failing auth.
+            db.rollback()
+            state = db.get(SystemControlState, GLOBAL_STATE_ID)
+            if state is None:
+                raise
     db.refresh(state)
     return state
 
@@ -66,6 +83,35 @@ def trigger_emergency_stop(
         )
     )
     cancelled_tasks = int(task_res.rowcount or 0)
+    db.execute(
+        update(AgentExecution)
+        .where(AgentExecution.status == "running")
+        .values(status="cancelled", error_classification="emergency_stop", completed_at=now)
+    )
+
+    # Fence queued work and prevent the next step of running work. An external call
+    # already dispatched may finish; this state does not claim to undo it.
+    queued_jobs = list(
+        db.scalars(
+            select(BackgroundJob).where(BackgroundJob.state.in_(["queued", "retry_wait", "running"]))
+        ).all()
+    )
+    for job in queued_jobs:
+        job.state = "cancelled"
+        job.updated_at = now
+        job.completed_at = now
+        job.next_retry_at = None
+        job.cancellation_requested_at = job.cancellation_requested_at or now
+        job.worker_token = None
+        job.lease_expires_at = None
+        db.add(
+            BackgroundJobEvent(
+                job_id=job.id,
+                owner_id=job.owner_id,
+                event_type="cancelled_by_emergency_stop",
+                detail="Job fenced by global Emergency Stop; an already-dispatched action may finish.",
+            )
+        )
 
     # Cancel all pending and unconsumed approved requests
     app_res = db.execute(
@@ -86,6 +132,7 @@ def trigger_emergency_stop(
             {
                 "mode": "emergency_stopped",
                 "cancelled_agent_tasks": cancelled_tasks,
+                "cancelled_background_jobs": len(queued_jobs),
                 "cancelled_approvals": cancelled_approvals,
             }
         ),

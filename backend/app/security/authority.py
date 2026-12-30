@@ -61,12 +61,14 @@ class SecurityAuthority:
         action_type: str,
         resource_summary: str,
         payload: dict[str, Any] | None,
+        approval_context: dict[str, str | int] | None = None,
     ) -> SecurityDecision:
         request_gate = self.authorize(
             "approval_request",
             resource_summary=resource_summary,
             payload=payload,
             allow_daily_policy=False,
+            approval_context=approval_context,
         )
         if not request_gate.allowed:
             return request_gate
@@ -142,6 +144,7 @@ class SecurityAuthority:
         approval_id: str | None = None,
         allow_daily_policy: bool = True,
         audit_on_allow: bool = False,
+        approval_context: dict[str, str | int] | None = None,
     ) -> SecurityDecision:
         norm_action = action_type.strip().lower()
         zone = classify_action(norm_action)
@@ -214,6 +217,7 @@ class SecurityAuthority:
                 action_type=norm_action,
                 resource_summary=resource_summary,
                 payload=payload,
+                approval_context=approval_context,
             )
             if valid:
                 audit = self._audit(norm_action, resource_summary, payload, "approved", "success", msg)

@@ -10,8 +10,9 @@ from starlette.responses import Response
 
 from app.api.v1 import chat, health, hubs, memory, screen, security, tools_and_agents
 from app.core.config import get_settings
-from app.core.database import init_db
+from app.core.database import SessionLocal, init_db
 from app.core.logging import logger
+from app.jobs.worker import JobWorker
 from app.security.auth import require_owner_auth
 
 settings = get_settings()
@@ -21,8 +22,26 @@ settings = get_settings()
 async def lifespan(_app: FastAPI):
     init_db()
     logger.info("ORBIT API v%s initialized (local-first mode).", settings.app_version)
-    yield
-    logger.info("ORBIT API shutting down.")
+    worker: JobWorker | None = None
+    if settings.job_worker_enabled and not getattr(_app.state, "disable_job_worker", False):
+        worker = JobWorker(
+            SessionLocal,
+            poll_seconds=settings.job_poll_seconds,
+            lease_seconds=settings.job_lease_seconds,
+            recovery_batch_size=settings.job_recovery_batch_size,
+            execution_timeout_seconds=settings.job_execution_timeout_seconds,
+            retry_base_seconds=settings.job_retry_base_seconds,
+            retry_max_seconds=settings.job_retry_max_seconds,
+            max_attempts=settings.job_max_attempts,
+        )
+        _app.state.job_worker = worker
+        await worker.start()
+    try:
+        yield
+    finally:
+        if worker is not None:
+            await worker.stop(timeout=settings.job_shutdown_timeout_seconds)
+        logger.info("ORBIT API shutting down.")
 
 
 def create_app() -> FastAPI:

@@ -54,6 +54,8 @@ export interface ApprovalRequest {
   action_hash: string;
   status: string;
   requested_by: string;
+  agent_task_id?: string | null;
+  agent_step_id?: number | null;
   decision_note: string;
   created_at: string;
   decided_at: string | null;
@@ -66,6 +68,8 @@ export interface ApprovalRequestInput {
   resource_summary: string;
   payload: Record<string, unknown>;
   ttl_minutes?: number;
+  agent_task_id?: string;
+  agent_step_id?: number;
 }
 
 export interface SystemStats {

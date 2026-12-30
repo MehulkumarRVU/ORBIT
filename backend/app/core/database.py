@@ -59,6 +59,7 @@ def init_db(target_engine: Engine | None = None) -> None:
                 row[1] for row in connection.exec_driver_sql("PRAGMA table_info(memories)").all()
             }
             additive_memory_columns = {
+                "owner_id": "VARCHAR(80) NOT NULL DEFAULT 'owner'",
                 "memory_key": "VARCHAR(120)",
                 "source_conversation_id": "VARCHAR(36)",
                 "source_message_id": "VARCHAR(36)",
@@ -67,10 +68,16 @@ def init_db(target_engine: Engine | None = None) -> None:
             for column_name, column_type in additive_memory_columns.items():
                 if column_name not in memory_columns:
                     connection.exec_driver_sql(f"ALTER TABLE memories ADD COLUMN {column_name} {column_type}")
+            connection.exec_driver_sql("UPDATE memories SET owner_id = 'owner' WHERE owner_id IS NULL OR trim(owner_id) = ''")
             connection.exec_driver_sql("UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL")
             conversation_columns = {
                 row[1] for row in connection.exec_driver_sql("PRAGMA table_info(conversations)").all()
             }
+            if "owner_id" not in conversation_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE conversations ADD COLUMN owner_id VARCHAR(80) NOT NULL DEFAULT 'owner'"
+                )
+            connection.exec_driver_sql("UPDATE conversations SET owner_id = 'owner' WHERE owner_id IS NULL OR trim(owner_id) = ''")
             if "is_private" not in conversation_columns:
                 connection.exec_driver_sql(
                     "ALTER TABLE conversations ADD COLUMN is_private BOOLEAN NOT NULL DEFAULT 0"
@@ -79,13 +86,74 @@ def init_db(target_engine: Engine | None = None) -> None:
                 "CREATE INDEX IF NOT EXISTS ix_conversations_is_private ON conversations (is_private)"
             )
             connection.exec_driver_sql(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_memories_type_key_private "
-                "ON memories (memory_type, memory_key, is_private)"
+                "DROP INDEX IF EXISTS uq_memories_type_key_private"
             )
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_memories_owner_type_key_private "
+                "ON memories (owner_id, memory_type, memory_key, is_private)"
+            )
+            connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_memories_owner_id ON memories (owner_id)")
+            connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_conversations_owner_id ON conversations (owner_id)")
             connection.exec_driver_sql(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_paired_devices_token_hash "
                 "ON paired_devices (token_hash)"
             )
+            agent_task_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(agent_tasks)").all()
+            }
+            for column_name, column_type in {
+                "owner_id": "VARCHAR(80) NOT NULL DEFAULT 'owner'",
+                "agent_id": "VARCHAR(100) NOT NULL DEFAULT 'orbit.generalist'",
+                "registry_version": "INTEGER NOT NULL DEFAULT 1",
+                "execution_owner_id": "VARCHAR(80)",
+                "execution_token": "VARCHAR(80)",
+                "execution_generation": "INTEGER NOT NULL DEFAULT 0",
+                "execution_lease_expires_at": "DATETIME",
+                "last_execution_id": "VARCHAR(36)",
+            }.items():
+                if column_name not in agent_task_columns:
+                    connection.exec_driver_sql(f"ALTER TABLE agent_tasks ADD COLUMN {column_name} {column_type}")
+            connection.exec_driver_sql("UPDATE agent_tasks SET owner_id = 'owner' WHERE owner_id IS NULL OR trim(owner_id) = ''")
+            connection.exec_driver_sql("UPDATE agent_tasks SET agent_id = 'orbit.generalist' WHERE agent_id IS NULL OR trim(agent_id) = ''")
+            connection.exec_driver_sql("UPDATE agent_tasks SET registry_version = 1 WHERE registry_version IS NULL OR registry_version < 1")
+            connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_owner_id ON agent_tasks (owner_id)")
+            connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_agent_id ON agent_tasks (agent_id)")
+            connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_last_execution_id ON agent_tasks (last_execution_id)")
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_agent_tasks_execution_owner_id ON agent_tasks (execution_owner_id)"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_agent_tasks_execution_token ON agent_tasks (execution_token)"
+            )
+
+            approval_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(approval_requests)").all()
+            }
+            for column_name, column_type in {
+                "owner_id": "VARCHAR(80) NOT NULL DEFAULT 'owner'",
+                "agent_task_id": "VARCHAR(36)",
+                "agent_step_id": "INTEGER",
+            }.items():
+                if column_name not in approval_columns:
+                    connection.exec_driver_sql(f"ALTER TABLE approval_requests ADD COLUMN {column_name} {column_type}")
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_approval_requests_owner_id ON approval_requests (owner_id)"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_approval_requests_agent_task_id ON approval_requests (agent_task_id)"
+            )
+
+            job_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(background_jobs)").all()
+            }
+            if "ownership_generation" not in job_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE background_jobs ADD COLUMN ownership_generation INTEGER NOT NULL DEFAULT 0"
+                )
+            if "cancellation_requested_at" not in job_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE background_jobs ADD COLUMN cancellation_requested_at DATETIME"
+                )
             connection.exec_driver_sql(
                 """
                 CREATE TRIGGER IF NOT EXISTS tool_executions_no_update
@@ -101,6 +169,38 @@ def init_db(target_engine: Engine | None = None) -> None:
                 BEFORE DELETE ON tool_executions
                 BEGIN
                     SELECT RAISE(ABORT, 'tool_executions is append-only');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS background_job_events_no_update
+                BEFORE UPDATE ON background_job_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'background_job_events is append-only');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS background_job_events_no_delete
+                BEFORE DELETE ON background_job_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'background_job_events is append-only');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS background_jobs_valid_state_transition
+                BEFORE UPDATE OF state ON background_jobs
+                WHEN OLD.state <> NEW.state AND NOT (
+                    (OLD.state = 'queued' AND NEW.state IN ('running', 'cancelled')) OR
+                    (OLD.state = 'running' AND NEW.state IN ('retry_wait', 'succeeded', 'failed', 'cancelled')) OR
+                    (OLD.state = 'retry_wait' AND NEW.state IN ('running', 'failed', 'cancelled'))
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'invalid background job state transition');
                 END
                 """
             )

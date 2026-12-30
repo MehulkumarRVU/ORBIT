@@ -49,16 +49,18 @@ def build_system_prompt(language: str, memory_lines: list[str]) -> str:
 
 
 class ConversationService:
-    def __init__(self, db: Session, router: IntelligenceRouter) -> None:
+    def __init__(self, db: Session, router: IntelligenceRouter, owner_id: str = "owner") -> None:
         self.db = db
         self.router = router
-        self.memory_service = MemoryService(db)
+        self.owner_id = owner_id
+        self.memory_service = MemoryService(db, owner_id=owner_id)
         self.security = SecurityAuthority(db)
 
     def list_conversations(self, limit: int = 50) -> list[ConversationOut]:
         stmt = (
             select(Conversation, func.count(Message.id))
             .outerjoin(Message, Message.conversation_id == Conversation.id)
+            .where(Conversation.owner_id == self.owner_id)
             .group_by(Conversation.id)
             .order_by(desc(Conversation.updated_at))
             .limit(limit)
@@ -78,10 +80,12 @@ class ConversationService:
         ]
 
     def get_conversation(self, conversation_id: str) -> Conversation | None:
-        return self.db.get(Conversation, conversation_id)
+        return self.db.scalar(select(Conversation).where(
+            Conversation.id == conversation_id, Conversation.owner_id == self.owner_id
+        ))
 
     def delete_conversation(self, conversation_id: str, approval_id: str | None = None) -> bool:
-        conv = self.db.get(Conversation, conversation_id)
+        conv = self.get_conversation(conversation_id)
         if not conv:
             return False
         decision = self.security.authorize_delete("conversation", conversation_id, approval_id)
@@ -105,7 +109,9 @@ class ConversationService:
 
         conv: Conversation | None = None
         if req.conversation_id:
-            conv = self.db.get(Conversation, req.conversation_id)
+            conv = self.get_conversation(req.conversation_id)
+            if conv is None:
+                raise LookupError("Conversation not found.")
 
         effective_private = req.is_private or bool(conv and conv.is_private)
 
@@ -117,7 +123,12 @@ class ConversationService:
 
         if conv is None:
             title = normalized_message.splitlines()[0][:64] or "New Conversation"
-            conv = Conversation(title=title, language=response_language, is_private=effective_private)
+            conv = Conversation(
+                owner_id=self.owner_id,
+                title=title,
+                language=response_language,
+                is_private=effective_private,
+            )
             self.db.add(conv)
             self.db.commit()
             self.db.refresh(conv)

@@ -346,6 +346,8 @@ export function AgentsView() {
           action_type: actionType,
           resource_summary: `tool:${actionType}`,
           payload: step.arguments,
+          agent_task_id: task.id,
+          agent_step_id: step.id,
         });
         ids.push(request.id);
       }

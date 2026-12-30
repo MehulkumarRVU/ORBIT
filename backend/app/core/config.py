@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,6 +30,18 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5-coder:7b"
     ollama_timeout: float = 120.0
+
+    # Local SQLite-backed background job worker.
+    job_worker_enabled: bool = True
+    job_poll_seconds: float = Field(default=1.0, ge=0.1, le=30.0)
+    job_lease_seconds: int = Field(default=120, ge=10, le=3600)
+    job_recovery_batch_size: int = Field(default=100, ge=1, le=1000)
+    job_execution_timeout_seconds: int = Field(default=900, ge=1, le=86400)
+    job_max_attempts: int = Field(default=3, ge=1, le=10)
+    job_max_pending: int = Field(default=100, ge=1, le=1000)
+    job_retry_base_seconds: float = Field(default=2.0, ge=0.1, le=3600.0)
+    job_retry_max_seconds: float = Field(default=60.0, ge=1.0, le=86400.0)
+    job_shutdown_timeout_seconds: float = Field(default=30.0, ge=0.1, le=600.0)
 
     # Optional Cloud AI (strictly opt-in via env vars)
     cloud_provider: str = "none"  # none | gemini | openai_compatible

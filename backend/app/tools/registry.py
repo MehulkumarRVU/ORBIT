@@ -5,6 +5,7 @@ import platform
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import psutil
@@ -12,9 +13,11 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.agents.registry import AgentExecutionContext
 from app.models.entities import ToolExecution
 from app.schemas.schemas import ToolSpec
 from app.security.authority import SecurityAuthority
+from app.tools.execution_fence import ExecutionFence, ExecutionFenceLost
 from app.tools.application_launcher import launch_application, list_allowed_apps
 
 TOOL_SPECS: list[ToolSpec] = [
@@ -121,8 +124,23 @@ class ToolRegistry:
         arguments: dict[str, Any],
         approved: bool = False,  # Ignored for Yellow/Red Zone enforcement; server approval_id required.
         approval_id: str | None = None,
+        approval_context: dict[str, str | int] | None = None,
+        execution_fence: ExecutionFence | None = None,
+        agent_context: AgentExecutionContext | None = None,
     ) -> ToolExecution:
         _ = approved  # Explicitly never trust caller-supplied boolean for sensitive actions.
+
+        if execution_fence is not None:
+            try:
+                execution_fence()
+            except ExecutionFenceLost:
+                return self._record(
+                    tool_name,
+                    arguments,
+                    {"error": "Execution ownership was lost before authorization."},
+                    approval_status="denied",
+                    execution_status="blocked",
+                )
 
         # Global Emergency Stop and Zone enforcement always run first via SecurityAuthority.
         spec = next((t for t in TOOL_SPECS if t.name == tool_name), None)
@@ -142,12 +160,22 @@ class ToolRegistry:
                 execution_status="blocked",
             )
 
+        if agent_context is not None and spec.category not in agent_context.allowed_tool_categories:
+            return self._record(
+                tool_name,
+                arguments,
+                {"error": "Agent capability policy does not permit this tool category."},
+                approval_status="denied",
+                execution_status="blocked",
+            )
+
         decision = self.security.authorize(
             tool_name,
             resource_summary=f"tool:{tool_name}",
             payload=arguments,
             approval_id=approval_id,
             allow_daily_policy=True,
+            approval_context=approval_context,
         )
         if not decision.allowed:
             return self._record(
@@ -159,6 +187,8 @@ class ToolRegistry:
             )
 
         try:
+            if execution_fence is not None:
+                execution_fence()
             result = self._dispatch(tool_name, arguments)
             return self._record(
                 tool_name,
@@ -166,6 +196,14 @@ class ToolRegistry:
                 result,
                 approval_status=decision.approval_status,
                 execution_status="success",
+            )
+        except ExecutionFenceLost:
+            return self._record(
+                tool_name,
+                arguments,
+                {"error": "Execution ownership was lost before dispatch."},
+                approval_status="denied",
+                execution_status="blocked",
             )
         except Exception as exc:
             return self._record(

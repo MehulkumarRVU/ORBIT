@@ -204,7 +204,7 @@ The source-level architecture, threat model, and model inventory are recorded in
 
 #### P2.1.1 — Capture Foundation
 
-**Implementation status:** One-shot capture foundation implemented. Packaged WebView2 and physical capture acceptance tests remain outstanding. P2.1.2 is not started.
+**Implementation status:** Secure one-shot capture foundation remains implemented independently. Packaged WebView2 and physical capture acceptance tests remain outstanding. P2.1.2 is closed as evaluation-only and local vision implementation is deferred; no vision provider has been implemented.
 
 - Added an explicit Capture Screen control that calls the WebView display picker from the click path, reads one frame only, resizes to at most 1920×1080, sends one JPEG to the local backend, and stops tracks. The visible status and privacy disclosure say the backend validates and discards the image without analysis.
 - Added authenticated `POST /api/v1/screen/capture` with a 2 MiB request limit, JPEG MIME/framing and dimension checks, SecurityAuthority authorization, Emergency Stop checks before and after input handling, and safe metadata-only auditing. The endpoint has no database image storage, memory integration, AI provider call, cloud route, or tool/agent connection.
@@ -213,7 +213,69 @@ The source-level architecture, threat model, and model inventory are recorded in
 - **Verification:** results for backend, desktop, TypeScript, and production build are recorded in `docs/audits/P2_1_1_CAPTURE_IMPLEMENTATION.md`. Unit tests do not prove the real packaged WebView2 picker, OS consent surface, multi-monitor/DPI behavior, or physical capture.
 - **Limitations:** Backend checks JPEG marker/scan framing and dimensions, but does not decode compressed pixel data. There is no OCR or visual understanding. The selected screen contents are sensitive; avoid capturing secrets. A screenshot cannot authorize or invoke desktop automation.
 
-P2.1.1 is complete at the automated foundation level only. Stop here pending explicit approval before P2.1.2 — Local Vision Integration.
+P2.1.1 remains implemented at the automated foundation level only. Its one-shot local-backend capture path is independent of P2.1.2 and remains in place; packaged WebView2/physical acceptance is still outstanding.
+
+#### P2.1.2 — Local Vision Model Evaluation (evaluation only)
+
+**Final status: CLOSED — EVALUATION ONLY; LOCAL VISION DEFERRED.** Moondream 1.8B and Qwen2.5-VL 3B were pulled with separate approval and evaluated locally. Neither model is approved for implementation on the current hardware.
+
+- The exact tags `moondream:1.8b` and `qwen2.5vl:3b` pulled successfully, with reported local sizes 1.7 GB and 3.2 GB. Qwen digest is `fb90415cde1e`; no other candidate was pulled. Both evaluation models remain installed locally and were unloaded after their runs; neither was uninstalled.
+- Moondream’s seven sequential requests used generated in-memory synthetic dashboard/dialog images and were sent directly to the Ollama loopback API. Qwen used the same image generation and first dashboard prompt; the request was canceled before a response, and the remaining six Qwen cases were not run because available memory fell below 0.4 GB.
+- Cold first requests for two distinct images took **83.2 s** and **73.1 s** wall time. Ollama reported 6.57 s model load for the first request; both initial unique-image prompt evaluations took about 56–62 s. Repeated/warm wall times ranged from **3.8–15.7 s**. The outputs still varied and were not reliably useful.
+- Available system RAM was 3.77 GB before benchmark requests, fell to a sampled low of 1.69 GB during them, and was 4.33 GB after explicit unload. `ollama ps` showed **100% CPU**, 1.3 GB loaded model size, context 2048, and 0 bytes of VRAM use. A `llama-server.exe` snapshot during inference showed 2.44 GB RSS / 2.64 GB private memory. `ollama stop moondream:1.8b` succeeded, `ollama ps` became empty, and the runner exited.
+- All seven calls returned without a crash or timeout. Description quality was poor/inconsistent: some broad dashboard details were recognized, but values/units and dialog text were wrong or hallucinated; two follow-up answers contained only coordinate-like values instead of descriptions. This is not a reliable screen OCR/troubleshooting result.
+- All inputs stayed on localhost. No screenshot files, cloud calls, conversation/memory writes, agent/tool execution, or automation occurred. No application code, schemas, or dependencies were changed; no Code Integrity setting was changed. The approved model remains installed locally but was unloaded after measurement.
+- Qwen loaded on 100% CPU and its runner reached about 3.80 GB RSS / 4.42 GB private memory. Available RAM fell from 2.92 GB before inference to a 327 MB low. The first image request had not returned after about three minutes and was canceled. `ollama stop qwen2.5vl:3b` unloaded it; `ollama ps` became empty and available RAM later measured 4.06 GB. No Qwen output quality or repeated inference result is available.
+- Moondream returned seven requests but had 73–83 s first unique-image wall times and inconsistent/hallucinated descriptions; warm calls took 3.8–15.7 s. Qwen yielded no result in the observed run window. Both ran 100% CPU with zero VRAM reported.
+- **Recommendation:** do not implement a vision provider from these results. Moondream’s description reliability failed the basic screen test. Qwen did not complete one screenshot request while consuming nearly all available RAM. Qwen quality is unmeasured; catalog claims are not performance results.
+- **Feasibility:** local Ollama accepted Qwen image input, so the image path is technically compatible. Practical readiness is not demonstrated. Keep implementation gated on a model that meets measured unique-image latency, memory headroom, and repeatable quality requirements. Any future path must remain local-only and separate from automatic cloud routing.
+- Full timings, outputs, memory measurements, method, and limitations are recorded in `docs/audits/P2_1_2_LOCAL_VISION_EVALUATION.md`.
+
+P2.1.2 is closed as evaluation-only. Local vision implementation is deferred because neither candidate met the current evidence bar: Moondream had excessive cold latency, memory pressure, and unreliable descriptions; Qwen did not return within about three minutes and available RAM fell to 327 MB. P2.1.1 secure one-shot capture remains implemented independently. Do not uninstall either model. P2.2.1 architecture audit is now complete; wait for approval before P2.2.2 implementation.
+
+#### P2.2.1 — Durable Background Jobs & Agent Orchestration Architecture Audit
+
+**Status:** Audit complete; read-only.
+
+The source audit confirmed that `AgentTask` persists a plan, while `AgentOrchestrator.execute` runs all steps synchronously in the authenticated request. ORBIT has no durable worker/queue, atomic task claim, lease, startup recovery, retry policy, task-level idempotency, or user cancellation endpoint. Tool allowlisting, `SecurityAuthority`, exact approval validation, Emergency Stop, daily policy limits, owner authentication and append-only tool audit remain the existing action boundaries.
+
+Recommended direction is a sequential, bounded SQLite-backed local worker with atomic claims, lease/recovery state, per-step outcomes and execution-time security checks. Redis/Celery is not justified by current single-owner/local hardware requirements. No application source, schema, dependency or security changes were made, and tests were inspected but not run for this audit. Details and implementation/test/migration gates are in [P2.2 audit](../audits/P2_2_BACKGROUND_JOBS_AUDIT.md), [architecture recommendation](../audits/P2_2_BACKGROUND_JOBS_ARCHITECTURE.md), and [security review](../audits/P2_2_BACKGROUND_JOBS_SECURITY_REVIEW.md).
+
+#### P2.2.2 — Persistent Background Job Engine
+
+**Status:** P2.2.2.4 final independent verification was completed, and the user conditionally approved the documented single-process SQLite deployment to proceed to P2.2.3.
+
+Added a SQLite-backed `BackgroundJob` and append-only lifecycle event table, authenticated API, idempotency, atomic claims and queue admission, monotonic job fencing generations, per-dispatch lease checks, and a shared AgentTask reservation for sync/background execution. Agent approvals bind owner, task, step and exact action/resource/payload. Worker sessions close before handlers; polling/heartbeat errors are supervised with bounded backoff and health status. Emergency Stop fences queued/running/retry-wait jobs; existing SecurityAuthority, tool allowlists and daily limits remain active. Agent execution is not auto-retried after uncertain outcomes.
+
+P2.2.2.2 traced the reservation failure to SQLite `DATETIME` deserialization dropping timezone information while SQLAlchemy’s ORM update evaluator compared that naive value with aware UTC. P2.2.2.3 adds a type adapter that binds UTC consistently and restores UTC awareness on result load, preserving the existing database column representation. A real background execution test also exposed that the worker’s post-handler job fence called a task reservation callback after the orchestrator released that reservation; the orchestrator now detaches the task callback after the final task step, before release. Per-step and per-dispatch reservation checks remain in place.
+
+P2.2.2.4 final verification reported backend **98 passed**; desktop **18 passed across 3 files**; TypeScript and production build passed; `git diff --check` passed. Its disposable-database probes verified UTC storage/load, real API synchronous execution, one-step and two-step background execution, stale lease and generation rejection, cross-path task reservation, and Emergency Stop during an active handler. The initial recovery limit of 100 rows per invocation is addressed by P2.2.3 iterative batches.
+
+#### P2.2.3 — Recovery, Cancellation & Reliability Hardening
+
+**Status:** P2.2.3.2 remediations were independently verified in P2.2.3.3. Approval is recommended for the documented single-process SQLite deployment, subject to the residual limitations recorded below. P2.2.4 has not started and remains unauthorized.
+
+P2.2.3 adds repeated bounded expired-lease recovery, persisted owner-scoped cancellation, cooperative execution cancellation checks, execution deadlines, and safe recovery health fields. The additive SQLite migration adds `background_jobs.cancellation_requested_at`. A request to cancel queued/retry-wait work immediately records the terminal cancelled state; a running job records a cancellation request and stops at its next cooperative fence. Shutdown requests cooperative cancellation after the configured wait period. These paths cannot undo an external operation already dispatched or forcibly stop an arbitrary synchronous handler.
+
+P2.2.3.2 adds periodic recovery sweeps and schedules recovery after claimed-job exceptions; background task reservations now use and are capped by the job's confirmed lease expiry. Recovery marks an abandoned task failed and clears its reservation only after token, generation and expiry predicates still match, and never resets it for automatic replay. A dedicated regression injects a real finalization write failure and waits for the running worker to recover the expired job without restart. Additional tests cover a 10-second job lease, reservation expiry during execution, both leases expiring after a worker crash, stale release, and reserving a fresh task after reconciliation. Durable human approval waiting remains explicitly out of scope; a queued task awaiting approval can be cancelled, but the worker does not park a running job for a human decision.
+
+Independent P2.2.3.3 verification reran the backend (**116 passed**) and desktop (**18 passed across 3 files**) suites. Disposable probes recovered 250, 500 and 1,000 expired jobs in 3, 5 and 10 batches; two injected recovery query failures were followed by same-worker recovery without restart. A lease-boundary race can briefly leave a renewed job row paired with an expired task reservation that recovery fails closed; the dispatch fence blocks execution and the worker finalizes the job under token/generation checks. This is not atomic two-row renewal. Uncooperative handlers can outlive shutdown drain timeout, already-started external operations cannot be revoked, SQLite operation is single-process, and durable human approval waiting is absent. See [P2.2.3.3 independent verification](../audits/P2_2_3_3_INDEPENDENT_VERIFICATION.md).
+
+**Status:** P2.2.3 is approved for the documented single-process SQLite deployment. Residual limits remain: no distributed workers or durable human approval waiting; non-cooperative handlers and already-started external operations cannot be forcibly undone.
+
+#### P2.2.4.1 — Multi-Agent Orchestration Architecture Audit
+
+**Status:** P2.2.4.2 registry, execution identity and single-owner ownership foundation implemented and verified; awaiting independent review. P2.2.4.3 is not started.
+
+P2.2.4.1 found the current `AgentOrchestrator` plans and executes one bounded sequential AgentTask through the shared ToolRegistry and SecurityAuthority, with no delegation graph. P2.2.4.2 adds a controlled code-defined registry (`orbit.generalist` v1), validated capability/category ceilings, provider/model preference fields and a persisted AgentExecution identity containing owner, agent/version, parent ID (nullable), task, execution ID and optional job ID. The authenticated API lists registry entries and task executions. Agent definitions do not grant consequential tool authority; ToolRegistry and SecurityAuthority remain mandatory.
+
+Ownership columns were added to AgentTask, Conversation and Memory. Existing SQLite rows are backfilled to the established singleton `owner`; legacy tasks map to the one built-in agent version. IDs, content and statuses are preserved. API/service access is owner-scoped. This preserves current single-owner auth and is not multi-user tenant isolation. Agent context is `none`; no private conversation or memory is implicitly shared. Planning retains the current `auto` route and possible configured cloud fallback. Delegation, child jobs, parent/child cancellation, aggregation and parallel execution remain missing.
+
+Checks: backend **124 passed**; desktop **18 passed across 3 files**; TypeScript and production build passed. The disposable legacy-schema test ran `init_db` twice and verified owner/agent backfill and preservation of old row content. See [P2.2.4.2 implementation report](../audits/P2_2_4_2_AGENT_REGISTRY_IMPLEMENTATION.md), [P2.2.4.1 architecture audit](../audits/P2_2_4_MULTI_AGENT_ARCHITECTURE_AUDIT.md), [security review](../audits/P2_2_4_MULTI_AGENT_SECURITY_REVIEW.md), and [architecture recommendation](../audits/P2_2_4_MULTI_AGENT_ARCHITECTURE.md).
+
+**Next:** Wait for independent review and approval before P2.2.4.3. Keep local vision deferred and P2.1.1 screen capture independent.
+
+Initial adversarial findings and their individual remediation status, reproduction tests, and residual side-effect race are recorded in [P2.2.2 adversarial review](../audits/P2_2_2_ADVERSARIAL_REVIEW.md) and [P2.2.2.1 remediation report](../audits/P2_2_2_1_REMEDIATION_REPORT.md).
 
 ## Voice and Wake-Word Audit — Prior Preparation Record
 
@@ -369,3 +431,15 @@ States and primary transitions: `DISABLED` (startup/default, no capture) → use
 No performance, microphone, Code Integrity, or model-runtime test was run in this preparation phase. Native sherpa and PortAudio artifacts remain unverified under the enforced Windows policy. Do not install or download until the user separately approves it and IT provides an approved execution route.
 
 Phase 2 references: [sherpa-onnx PyPI metadata](https://pypi.org/pypi/sherpa-onnx/2.0.4/json), [sherpa-onnx-core PyPI metadata](https://pypi.org/pypi/sherpa-onnx-core/2.0.4/json), [sounddevice PyPI metadata](https://pypi.org/pypi/sounddevice/0.5.6/json), [NumPy 2.2.6 release notes](https://numpy.org/doc/stable/release/2.2.6-notes.html), [CFFI PyPI metadata](https://pypi.org/pypi/cffi/2.1.1/json), [pycparser PyPI metadata](https://pypi.org/pypi/pycparser/3.12/json), [sherpa-onnx KWS model details](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/), [sherpa Whisper model export/variants](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/whisper/export-onnx.html), [Whisper training/model card](https://github.com/openai/whisper/blob/main/model-card.md), [sherpa Code Integrity report](https://github.com/k2-fsa/sherpa-onnx/issues/4011), [KWS license clarification](https://github.com/k2-fsa/sherpa-onnx/issues/3802), [sounddevice Windows DLL details](https://python-sounddevice.readthedocs.io/en/0.5.6/installation.html), [PortAudio binaries](https://github.com/spatialaudio/portaudio-binaries), [ASIO binary license question](https://github.com/spatialaudio/python-sounddevice/issues/642), and [OpenAI Whisper MIT license](https://github.com/openai/whisper/blob/main/LICENSE).
+
+## P2.2.4.3 — Independent Agent Registry & Ownership Verification
+
+**Status:** Independent review completed. The P2.2.4.2 registry and single-owner identity foundation is conditionally approved for its current single-agent scope. Delegation remains gated.
+
+- Verification report: `docs/audits/P2_2_4_3_INDEPENDENT_VERIFICATION.md`.
+- Backend: 124 passed. Desktop: 18 passed across 3 files. TypeScript and production build passed. An isolated partially migrated SQLite probe passed. Pytest emitted a non-fatal cache-write permission warning.
+- No source, schema, dependency, or production database changes were made during review. No files were staged, committed, or pushed.
+- Medium finding: existing agent ID/version pairs do not have immutable content fingerprints; a future code release could reuse a version with changed definition contents. Enforce immutable versions before delegation.
+- Medium known limitation: `auto` planner routing can fall back to configured cloud inference; establish persisted local/cloud privacy ceilings before sharing context with child agents.
+- Low finding: individual ToolExecution audit rows do not directly reference AgentExecution. Add correlation before delegated per-step audit is required.
+- No critical or high finding was confirmed. P2.2.4.4 delegation and P2.2.4.4 implementation were not started.

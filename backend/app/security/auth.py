@@ -43,3 +43,12 @@ def require_owner_auth(request: Request) -> str:
             detail="Invalid or missing owner API token.",
         )
     return "owner_token"
+
+
+def stable_owner_id(_actor: str) -> str:
+    """Map authentication evidence to the current singleton owner key.
+
+    Token/loopback labels are not tenant IDs and are never persisted. This fixed
+    mapping remains until a separately approved multi-user identity design.
+    """
+    return "owner"

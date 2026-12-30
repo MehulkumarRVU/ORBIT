@@ -36,6 +36,22 @@ def compute_action_hash(action_type: str, resource_summary: str, payload: dict[s
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def compute_bound_action_hash(
+    action_type: str,
+    resource_summary: str,
+    payload: dict[str, Any] | None,
+    *,
+    owner_id: str,
+    agent_task_id: str,
+    agent_step_id: int,
+) -> str:
+    raw = (
+        f"{compute_action_hash(action_type, resource_summary, payload)}:"
+        f"{owner_id}:{agent_task_id}:{agent_step_id}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def create_approval_request(
     db: Session,
     action_type: str,
@@ -43,13 +59,29 @@ def create_approval_request(
     payload: dict[str, Any] | None,
     requested_by: str = "system",
     ttl_minutes: int = 30,
+    owner_id: str = "owner",
+    agent_task_id: str | None = None,
+    agent_step_id: int | None = None,
 ) -> ApprovalRequest:
     zone = classify_action(action_type)
 
     norm_action = action_type.strip().lower()
     norm_resource = resource_summary.strip()[:300]
     canonical = canonicalize_payload(payload)
-    action_hash = compute_action_hash(norm_action, norm_resource, payload)
+    if (agent_task_id is None) != (agent_step_id is None):
+        raise ValueError("Agent task and step bindings must be provided together.")
+    action_hash = (
+        compute_bound_action_hash(
+            norm_action,
+            norm_resource,
+            payload,
+            owner_id=owner_id,
+            agent_task_id=agent_task_id,
+            agent_step_id=agent_step_id,
+        )
+        if agent_task_id is not None and agent_step_id is not None
+        else compute_action_hash(norm_action, norm_resource, payload)
+    )
     expires_at = _utcnow() + timedelta(minutes=max(1, min(ttl_minutes, 1440)))
 
     req = ApprovalRequest(
@@ -60,6 +92,9 @@ def create_approval_request(
         action_hash=action_hash,
         status="pending",
         requested_by=requested_by.strip()[:120],
+        owner_id=owner_id,
+        agent_task_id=agent_task_id,
+        agent_step_id=agent_step_id,
         expires_at=expires_at,
     )
     db.add(req)
@@ -68,8 +103,8 @@ def create_approval_request(
     return req
 
 
-def list_approvals(db: Session, status: str = "") -> list[ApprovalRequest]:
-    stmt = select(ApprovalRequest)
+def list_approvals(db: Session, status: str = "", owner_id: str = "owner") -> list[ApprovalRequest]:
+    stmt = select(ApprovalRequest).where(ApprovalRequest.owner_id == owner_id)
     if status:
         stmt = stmt.where(ApprovalRequest.status == status)
     return list(db.scalars(stmt.order_by(desc(ApprovalRequest.created_at)).limit(100)).all())
@@ -80,8 +115,12 @@ def decide_approval(
     approval_id: str,
     approve: bool,
     decision_note: str = "",
+    owner_id: str = "owner",
 ) -> ApprovalRequest | None:
-    req = db.get(ApprovalRequest, approval_id, populate_existing=True)
+    req = db.scalar(select(ApprovalRequest).where(
+        ApprovalRequest.id == approval_id,
+        ApprovalRequest.owner_id == owner_id,
+    ).execution_options(populate_existing=True))
     if req is None:
         return None
     if req.status != "pending":
@@ -131,6 +170,7 @@ def verify_and_consume_approval(
     action_type: str,
     resource_summary: str,
     payload: dict[str, Any] | None,
+    approval_context: dict[str, str | int] | None = None,
 ) -> tuple[bool, str]:
     """Verify exact action/resource/payload binding and atomically consume (single-use)."""
     req = db.get(ApprovalRequest, approval_id, populate_existing=True)
@@ -156,7 +196,34 @@ def verify_and_consume_approval(
     if req.payload_json != canonical_payload:
         return False, "Approval payload mismatch."
 
-    expected_hash = compute_action_hash(norm_action, norm_resource, payload)
+    bound_task_id = req.agent_task_id
+    bound_step_id = req.agent_step_id
+    if approval_context is None:
+        if bound_task_id is not None or bound_step_id is not None:
+            return False, "Task-bound approval cannot be used outside its agent task step."
+        expected_hash = compute_action_hash(norm_action, norm_resource, payload)
+    else:
+        owner_id = approval_context.get("owner_id")
+        task_id = approval_context.get("agent_task_id")
+        step_id = approval_context.get("agent_step_id")
+        if (
+            not isinstance(owner_id, str)
+            or not isinstance(task_id, str)
+            or not isinstance(step_id, int)
+            or req.owner_id != owner_id
+            or bound_task_id != task_id
+            or bound_step_id != step_id
+        ):
+            return False, "Approval owner, task, or step binding mismatch."
+        expected_hash = compute_bound_action_hash(
+            norm_action,
+            norm_resource,
+            payload,
+            owner_id=owner_id,
+            agent_task_id=task_id,
+            agent_step_id=step_id,
+        )
+
     if not hmac.compare_digest(req.action_hash, expected_hash):
         return False, "Approval payload/resource hash mismatch (tampering or mismatched action blocked)."
 

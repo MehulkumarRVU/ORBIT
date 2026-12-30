@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -23,13 +26,14 @@ from app.security.approvals import (
     list_daily_policies,
     upsert_daily_policy,
 )
-from app.security.auth import get_auth_mode, require_owner_auth
+from app.security.auth import get_auth_mode, require_owner_auth, stable_owner_id
 from app.security.emergency_stop import (
     count_pending_approvals,
     ensure_control_state,
     resume_operations,
     trigger_emergency_stop,
 )
+from app.models.entities import AgentTask
 
 router = APIRouter(prefix="/security")
 
@@ -65,6 +69,7 @@ def emergency_stop(
         mode=state.mode,
         reason=state.reason,
         cancelled_agent_tasks=cancelled_tasks,
+        cancelled_background_jobs=int(json.loads(audit.output_json).get("cancelled_background_jobs", 0)),
         cancelled_approvals=cancelled_approvals,
         triggered_at=state.triggered_at,
         audit_log_id=audit.id,
@@ -90,9 +95,9 @@ def resume(
 def get_approvals(
     status: str = Query(default=""),
     db: Session = Depends(get_db),
-    _actor: str = Depends(require_owner_auth),
+    actor: str = Depends(require_owner_auth),
 ) -> list[ApprovalRequestOut]:
-    return [ApprovalRequestOut.model_validate(r) for r in list_approvals(db, status=status)]
+    return [ApprovalRequestOut.model_validate(r) for r in list_approvals(db, status=status, owner_id=stable_owner_id(actor))]
 
 
 @router.post("/approvals", response_model=ApprovalRequestOut, status_code=201)
@@ -101,6 +106,39 @@ def create_approval(
     db: Session = Depends(get_db),
     actor: str = Depends(require_owner_auth),
 ) -> ApprovalRequestOut:
+    if (payload.agent_task_id is None) != (payload.agent_step_id is None):
+        raise HTTPException(status_code=422, detail="Agent task and step bindings must be provided together.")
+    if payload.agent_task_id is not None and payload.agent_step_id is not None:
+        task = db.scalar(select(AgentTask).where(
+            AgentTask.id == payload.agent_task_id,
+            AgentTask.owner_id == stable_owner_id(actor),
+        ))
+        if task is None or task.status not in {"planned", "awaiting_approval"}:
+            raise HTTPException(status_code=409, detail="Agent task is unavailable for approval binding.")
+        try:
+            steps = json.loads(task.steps_json or "[]")
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=409, detail="Agent task steps are invalid.") from exc
+        matches = [
+            step for step in steps
+            if isinstance(step, dict) and step.get("id") == payload.agent_step_id
+        ] if isinstance(steps, list) else []
+        if (
+            len(matches) != 1
+            or matches[0].get("tool") != payload.action_type.strip().lower()
+            or payload.resource_summary.strip() != f"tool:{payload.action_type.strip().lower()}"
+            or matches[0].get("arguments", {}) != payload.payload
+            or not SecurityAuthority(db).requires_approval(payload.action_type)
+        ):
+            raise HTTPException(status_code=409, detail="Approval does not match the exact agent task step.")
+
+    approval_context = None
+    if payload.agent_task_id is not None and payload.agent_step_id is not None:
+        approval_context = {
+            "owner_id": stable_owner_id(actor),
+            "agent_task_id": payload.agent_task_id,
+            "agent_step_id": payload.agent_step_id,
+        }
     decision = SecurityAuthority(db).authorize_approval_request(
         payload.action_type,
         resource_summary=f"approval:{payload.action_type.strip().lower()}",
@@ -108,7 +146,10 @@ def create_approval(
             "action_type": payload.action_type.strip().lower(),
             "resource_summary": payload.resource_summary.strip(),
             "payload": payload.payload,
+            "agent_task_id": payload.agent_task_id,
+            "agent_step_id": payload.agent_step_id,
         },
+        approval_context=approval_context,
     )
     if not decision.allowed:
         status_code = 409 if decision.approval_status == "stopped" else 403
@@ -122,6 +163,9 @@ def create_approval(
             payload=payload.payload,
             requested_by=actor,
             ttl_minutes=payload.ttl_minutes,
+            owner_id=stable_owner_id(actor),
+            agent_task_id=payload.agent_task_id,
+            agent_step_id=payload.agent_step_id,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -133,7 +177,7 @@ def approve_request(
     approval_id: str,
     payload: ApprovalDecisionRequest,
     db: Session = Depends(get_db),
-    _actor: str = Depends(require_owner_auth),
+    actor: str = Depends(require_owner_auth),
 ) -> ApprovalRequestOut:
     decision = SecurityAuthority(db).authorize(
         "approval_decision",
@@ -144,7 +188,7 @@ def approve_request(
     if not decision.allowed:
         status_code = 409 if decision.approval_status == "stopped" else 403
         raise HTTPException(status_code=status_code, detail=decision.reason)
-    req = decide_approval(db, approval_id, approve=True, decision_note=payload.decision_note)
+    req = decide_approval(db, approval_id, approve=True, decision_note=payload.decision_note, owner_id=stable_owner_id(actor))
     if req is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
     return ApprovalRequestOut.model_validate(req)
@@ -155,7 +199,7 @@ def deny_request(
     approval_id: str,
     payload: ApprovalDecisionRequest,
     db: Session = Depends(get_db),
-    _actor: str = Depends(require_owner_auth),
+    actor: str = Depends(require_owner_auth),
 ) -> ApprovalRequestOut:
     decision = SecurityAuthority(db).authorize(
         "approval_decision",
@@ -166,7 +210,7 @@ def deny_request(
     if not decision.allowed:
         status_code = 409 if decision.approval_status == "stopped" else 403
         raise HTTPException(status_code=status_code, detail=decision.reason)
-    req = decide_approval(db, approval_id, approve=False, decision_note=payload.decision_note)
+    req = decide_approval(db, approval_id, approve=False, decision_note=payload.decision_note, owner_id=stable_owner_id(actor))
     if req is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
     return ApprovalRequestOut.model_validate(req)

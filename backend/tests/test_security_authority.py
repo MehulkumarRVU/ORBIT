@@ -63,6 +63,7 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             db.close()
 
     app.dependency_overrides[get_db] = override_db
+    app.state.disable_job_worker = True
     monkeypatch.setattr("app.api.v1.chat.get_router", lambda: StubRouter())
     monkeypatch.setattr("app.api.v1.tools_and_agents.get_router", lambda: StubRouter())
     monkeypatch.setattr("app.api.v1.hubs.get_router", lambda: StubRouter())
@@ -72,6 +73,7 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         yield tc, SessionMaker, db_url, engine
 
     app.dependency_overrides.clear()
+    app.state.disable_job_worker = False
     engine.dispose()
 
 
@@ -193,6 +195,7 @@ def test_non_lockout_and_optional_token_auth(test_env, monkeypatch: pytest.Monke
         "/api/v1/conversations",
         "/api/v1/memory",
         "/api/v1/agent/tasks",
+        "/api/v1/jobs",
         "/api/v1/email/drafts",
         "/api/v1/freelance/leads",
         "/api/v1/social/accounts",
@@ -204,6 +207,11 @@ def test_non_lockout_and_optional_token_auth(test_env, monkeypatch: pytest.Monke
     assert client.post(
         "/api/v1/security/approvals",
         json={"action_type": "launch_app", "resource_summary": "tool:launch_app", "payload": {"app_name": "notepad"}},
+    ).status_code == 401
+    assert client.post(
+        "/api/v1/jobs",
+        json={"task_id": "00000000-0000-0000-0000-000000000000", "approval_ids": []},
+        headers={"Idempotency-Key": "unauthorized-job-0001"},
     ).status_code == 401
     memory_payload = {
         "memory_type": "preference",
@@ -467,6 +475,39 @@ def test_approval_is_consumed_once_under_concurrency(test_env) -> None:
     assert results.count(False) == 7
 
 
+def test_task_and_step_bound_approval_rejects_reuse(test_env) -> None:
+    _client, SessionMaker, _url, _eng = test_env
+    task_id = "11111111-1111-4111-8111-111111111111"
+    other_task_id = "22222222-2222-4222-8222-222222222222"
+    with SessionMaker() as db:
+        request = create_approval_request(
+            db,
+            "launch_app",
+            "tool:launch_app",
+            {"app_name": "notepad"},
+            owner_id="owner",
+            agent_task_id=task_id,
+            agent_step_id=1,
+        )
+        decide_approval(db, request.id, approve=True)
+
+    def authorize(context: dict[str, str | int]):
+        with SessionMaker() as db:
+            return SecurityAuthority(db).authorize(
+                "launch_app",
+                "tool:launch_app",
+                {"app_name": "notepad"},
+                approval_id=request.id,
+                allow_daily_policy=False,
+                approval_context=context,
+            )
+
+    assert not authorize({"owner_id": "owner", "agent_task_id": other_task_id, "agent_step_id": 1}).allowed
+    assert not authorize({"owner_id": "owner", "agent_task_id": task_id, "agent_step_id": 2}).allowed
+    assert not authorize({"owner_id": "other-owner", "agent_task_id": task_id, "agent_step_id": 1}).allowed
+    assert authorize({"owner_id": "owner", "agent_task_id": task_id, "agent_step_id": 1}).allowed
+
+
 def test_red_zone_and_secret_guardrails(test_env) -> None:
     client, _SM, _url, _eng = test_env
 
@@ -556,6 +597,7 @@ def test_security_models_preserve_existing_tables(test_env) -> None:
         "memories",
         "tool_executions",
         "agent_tasks",
+        "agent_executions",
         "email_drafts",
         "freelance_leads",
         "income_entries",
@@ -566,6 +608,8 @@ def test_security_models_preserve_existing_tables(test_env) -> None:
         "system_control_state",
         "approval_requests",
         "daily_policy_limits",
+            "background_jobs",
+            "background_job_events",
     }
     assert set(Base.metadata.tables) == expected_tables
 

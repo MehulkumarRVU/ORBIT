@@ -14,7 +14,9 @@ async def test_application_lifespan_initializes_and_shuts_down_cleanly(monkeypat
     logger = Mock()
     monkeypatch.setattr("app.main.logger", logger)
 
-    async with lifespan(create_app()):
+    application = create_app()
+    application.state.disable_job_worker = True
+    async with lifespan(application):
         events.append("serving")
 
     assert events == ["database_initialized", "serving"]
@@ -32,7 +34,9 @@ async def test_application_lifespan_does_not_enter_service_after_startup_failure
 
     monkeypatch.setattr("app.main.init_db", fail_init)
     monkeypatch.setattr("app.main.logger", logger)
-    context = lifespan(create_app())
+    application = create_app()
+    application.state.disable_job_worker = True
+    context = lifespan(application)
 
     with pytest.raises(RuntimeError, match="database unavailable"):
         await context.__aenter__()

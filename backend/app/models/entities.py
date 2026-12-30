@@ -3,8 +3,10 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
 
 from app.core.database import Base
 
@@ -17,10 +19,38 @@ def _uuid() -> str:
     return str(uuid.uuid4())
 
 
+class UTCDateTime(TypeDecorator[datetime]):
+    """Round-trip UTC-aware datetimes over SQLite's timezone-naive DATETIME type.
+
+    SQLite stores the UTC wall-clock value without a timezone marker. Existing ORBIT
+    lease values were written as UTC, so reading naive values as UTC preserves those
+    rows while keeping Python comparisons consistently aware.
+    """
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        normalized = (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+        return normalized.replace(tzinfo=None) if dialect.name == "sqlite" else normalized
+
+    def process_result_value(self, value: datetime | None, _dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
 class Conversation(Base):
     __tablename__ = "conversations"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), default="owner", server_default=text("'owner'"), index=True)
     title: Mapped[str] = mapped_column(String(200), default="New Conversation")
     language: Mapped[str] = mapped_column(String(20), default="en")
     is_private: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
@@ -56,10 +86,11 @@ class Message(Base):
 class Memory(Base):
     __tablename__ = "memories"
     __table_args__ = (
-        Index("uq_memories_type_key_private", "memory_type", "memory_key", "is_private", unique=True),
+        Index("uq_memories_owner_type_key_private", "owner_id", "memory_type", "memory_key", "is_private", unique=True),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), default="owner", server_default=text("'owner'"), index=True)
     memory_type: Mapped[str] = mapped_column(String(40), default="fact", index=True)
     content: Mapped[str] = mapped_column(Text)
     tags: Mapped[str] = mapped_column(String(300), default="")
@@ -89,13 +120,92 @@ class AgentTask(Base):
     __tablename__ = "agent_tasks"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), default="owner", server_default=text("'owner'"), index=True)
+    agent_id: Mapped[str] = mapped_column(String(100), default="orbit.generalist", server_default=text("'orbit.generalist'"), index=True)
+    registry_version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
     objective: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="planned", index=True)  # planned | awaiting_approval | running | completed | failed
     steps_json: Mapped[str] = mapped_column(Text, default="[]")
     result_summary: Mapped[str] = mapped_column(Text, default="")
     requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
+    execution_owner_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    execution_token: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    execution_generation: Mapped[int] = mapped_column(Integer, default=0)
+    execution_lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_execution_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class AgentExecution(Base):
+    """Persisted identity for one actual synchronous or background agent run."""
+
+    __tablename__ = "agent_executions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    agent_id: Mapped[str] = mapped_column(String(100), index=True)
+    registry_version: Mapped[int] = mapped_column(Integer)
+    parent_execution_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    task_id: Mapped[str] = mapped_column(String(36), index=True)
+    job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="running", index=True)
+    error_classification: Mapped[str] = mapped_column(String(60), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class BackgroundJob(Base):
+    """Durable, owner-scoped work request claimed by the local worker."""
+
+    __tablename__ = "background_jobs"
+    __table_args__ = (
+        Index("uq_background_jobs_owner_idempotency", "owner_id", "idempotency_key", unique=True),
+        Index(
+            "uq_background_jobs_active_resource",
+            "owner_id",
+            "job_type",
+            "resource_key",
+            unique=True,
+            sqlite_where=text("state IN ('queued', 'running', 'retry_wait') AND resource_key <> ''"),
+        ),
+        Index("ix_background_jobs_claim", "state", "scheduled_at", "next_retry_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    job_type: Mapped[str] = mapped_column(String(80), index=True)
+    resource_key: Mapped[str] = mapped_column(String(120), default="")
+    input_json: Mapped[str] = mapped_column(Text, default="{}")
+    state: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancellation_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    worker_token: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    ownership_generation: Mapped[int] = mapped_column(Integer, default=0)
+    retry_safe: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_classification: Mapped[str] = mapped_column(String(60), default="")
+    error_summary: Mapped[str] = mapped_column(String(500), default="")
+    idempotency_key: Mapped[str] = mapped_column(String(120))
+
+
+class BackgroundJobEvent(Base):
+    """Redacted append-only lifecycle audit for background jobs."""
+
+    __tablename__ = "background_job_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    job_id: Mapped[str] = mapped_column(String(36), index=True)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    event_type: Mapped[str] = mapped_column(String(60))
+    detail: Mapped[str] = mapped_column(String(300), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
 class EmailDraft(Base):
@@ -227,6 +337,9 @@ class ApprovalRequest(Base):
     action_hash: Mapped[str] = mapped_column(String(64), index=True)
     status: Mapped[str] = mapped_column(String(30), default="pending", index=True)  # pending | approved | consumed | denied | cancelled | expired
     requested_by: Mapped[str] = mapped_column(String(120), default="system")
+    owner_id: Mapped[str] = mapped_column(String(80), default="owner", index=True)
+    agent_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    agent_step_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     decision_note: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

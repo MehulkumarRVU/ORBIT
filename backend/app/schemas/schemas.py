@@ -163,12 +163,19 @@ class ToolExecutionOut(ORMBase):
 
 # --- Agent ---
 class AgentPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     objective: str = Field(min_length=3, max_length=2000)
     language: str = "en"
+    agent_id: str = Field(default="orbit.generalist", min_length=3, max_length=100)
 
 
 class AgentTaskOut(ORMBase):
     id: str
+    owner_id: str = "owner"
+    agent_id: str = "orbit.generalist"
+    registry_version: int = 1
+    last_execution_id: str | None = None
     objective: str
     status: str
     steps_json: str
@@ -176,6 +183,76 @@ class AgentTaskOut(ORMBase):
     requires_approval: bool
     created_at: datetime
     updated_at: datetime
+
+
+class AgentDefinitionOut(BaseModel):
+    agent_id: str
+    display_name: str
+    description: str
+    role: str
+    capabilities: list[str]
+    allowed_tool_categories: list[str]
+    provider_preference: str
+    preferred_model: str | None
+    enabled: bool
+    version: int
+    context_access: str
+
+
+class AgentExecutionOut(ORMBase):
+    id: str
+    owner_id: str
+    agent_id: str
+    registry_version: int
+    parent_execution_id: str | None
+    task_id: str
+    job_id: str | None
+    status: str
+    error_classification: str
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+
+
+class AgentTaskExecutionJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=36)
+    approval_ids: list[str] = Field(default_factory=list, max_length=6)
+
+
+class BackgroundJobOut(BaseModel):
+    id: str
+    job_type: str
+    state: str
+    created_at: datetime
+    updated_at: datetime
+    scheduled_at: datetime | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    attempt_count: int
+    max_attempts: int
+    next_retry_at: datetime | None
+    lease_expires_at: datetime | None
+    cancellation_requested_at: datetime | None = None
+    error_classification: str
+    error_summary: str
+    idempotency_key: str
+
+
+class JobWorkerHealthOut(BaseModel):
+    state: str
+    consecutive_errors: int
+    last_error: str
+    last_success_at: datetime | None
+    last_poll_at: datetime | None
+    recovery_pending: bool = False
+    last_recovery_count: int = 0
+    last_recovery_batches: int = 0
+    last_reconciled_task_count: int = 0
+    recovery_failures: int = 0
+    last_recovery_error: str = ""
+    execution_timeout_seconds: int = 900
 
 
 # --- Email ---
@@ -430,6 +507,7 @@ class EmergencyStopResult(BaseModel):
     mode: str
     reason: str
     cancelled_agent_tasks: int
+    cancelled_background_jobs: int = 0
     cancelled_approvals: int
     triggered_at: datetime | None
     audit_log_id: str
@@ -446,6 +524,8 @@ class ApprovalRequestCreate(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     requested_by: str = Field(default="user", max_length=120)
     ttl_minutes: int = Field(default=30, ge=1, le=1440)
+    agent_task_id: str | None = Field(default=None, min_length=36, max_length=36)
+    agent_step_id: int | None = Field(default=None, ge=1, le=6)
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -461,6 +541,8 @@ class ApprovalRequestOut(ORMBase):
     action_hash: str
     status: str
     requested_by: str
+    agent_task_id: str | None = None
+    agent_step_id: int | None = None
     decision_note: str
     created_at: datetime
     decided_at: datetime | None

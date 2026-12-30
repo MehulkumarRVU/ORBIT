@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+import json
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from app.core.database import create_db_engine, get_db, init_db
 from app.intelligence.base import AIProviderError, ProviderResult
 from app.intelligence.router import IntelligenceRouter, RoutedResponse
 from app.main import app
+from app.tools.registry import ToolRegistry
 
 
 def _create_approval(
@@ -120,6 +122,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestCli
             db.close()
 
     app.dependency_overrides[get_db] = override_db
+    app.state.disable_job_worker = True
     monkeypatch.setattr("app.security.auth.get_settings", lambda: Settings(api_token=""))
     monkeypatch.setattr("app.api.v1.chat.get_router", lambda: StubRouter())
     monkeypatch.setattr("app.api.v1.tools_and_agents.get_router", lambda: StubRouter())
@@ -129,6 +132,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestCli
         yield tc
 
     app.dependency_overrides.clear()
+    app.state.disable_job_worker = False
     test_engine.dispose()
 
 
@@ -383,6 +387,161 @@ def test_agent_plan_approval_and_execute(client: TestClient) -> None:
     bypass = client.post(f"/api/v1/agent/tasks/{tid}/approve")
     assert bypass.status_code == 409
     assert client.get("/api/v1/agent/tasks").json()[0]["requires_approval"] is True
+
+
+def test_background_job_api_is_idempotent_and_owner_protected(client: TestClient) -> None:
+    task_response = client.post("/api/v1/agent/plan", json={"objective": "Check local system time"})
+    assert task_response.status_code == 201
+    task_id = task_response.json()["id"]
+    headers = {"Idempotency-Key": "desktop-submit-job-0001"}
+    created = client.post("/api/v1/jobs", json={"task_id": task_id, "approval_ids": []}, headers=headers)
+    assert created.status_code == 202
+    repeated = client.post("/api/v1/jobs", json={"task_id": task_id, "approval_ids": []}, headers=headers)
+    assert repeated.status_code == 202
+    assert repeated.json()["id"] == created.json()["id"]
+    assert client.get("/api/v1/jobs").status_code == 200
+    assert client.get(f"/api/v1/jobs/{created.json()['id']}").json()["state"] == "queued"
+    assert "input_json" not in created.json()
+
+
+def test_background_job_cancel_api_is_authenticated_and_owner_scoped(client: TestClient) -> None:
+    task_response = client.post("/api/v1/agent/plan", json={"objective": "Check local system time"})
+    task_id = task_response.json()["id"]
+    created = client.post(
+        "/api/v1/jobs",
+        json={"task_id": task_id, "approval_ids": []},
+        headers={"Idempotency-Key": "cancel-api-job-key-0001"},
+    )
+    assert created.status_code == 202
+    job_id = created.json()["id"]
+    cancelled = client.post(f"/api/v1/jobs/{job_id}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["state"] == "cancelled"
+    assert cancelled.json()["cancellation_requested_at"] is not None
+    assert client.post(f"/api/v1/jobs/{job_id}/cancel").status_code == 409
+    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 200
+
+
+
+def test_agent_approval_request_binds_exact_task_and_step(client: TestClient) -> None:
+    planned = client.post("/api/v1/agent/plan", json={"objective": "Open notepad"})
+    assert planned.status_code == 201
+    task = planned.json()
+    steps = json.loads(task["steps_json"])
+    sensitive = next(step for step in steps if step.get("tool") == "launch_app")
+    response = client.post(
+        "/api/v1/security/approvals",
+        json={
+            "action_type": "launch_app",
+            "resource_summary": "tool:launch_app",
+            "payload": sensitive["arguments"],
+            "agent_task_id": task["id"],
+            "agent_step_id": sensitive["id"],
+        },
+    )
+    assert response.status_code == 201
+    assert response.json()["agent_task_id"] == task["id"]
+    assert response.json()["agent_step_id"] == sensitive["id"]
+
+    wrong_step = client.post(
+        "/api/v1/security/approvals",
+        json={
+            "action_type": "launch_app",
+            "resource_summary": "tool:launch_app",
+            "payload": sensitive["arguments"],
+            "agent_task_id": task["id"],
+            "agent_step_id": sensitive["id"] + 1,
+        },
+    )
+    assert wrong_step.status_code == 409
+
+
+def test_sync_agent_endpoint_cannot_enter_a_task_reserved_for_background_work(client: TestClient) -> None:
+    from app.agents.task_reservation import reserve_agent_task
+    from app.models.entities import AgentTask
+
+    db_generator = app.dependency_overrides[get_db]()
+    db = next(db_generator)
+    try:
+        task = AgentTask(
+            objective="Get current time",
+            status="planned",
+            steps_json=json.dumps([
+                {
+                    "id": 1,
+                    "title": "Get current time",
+                    "tool": "get_time",
+                    "arguments": {},
+                    "requires_approval": False,
+                    "status": "pending",
+                }
+            ]),
+        )
+        db.add(task)
+        db.commit()
+        task_id = task.id
+        reservation = reserve_agent_task(db, task_id, "owner")
+        assert reservation is not None
+    finally:
+        db_generator.close()
+
+    response = client.post(f"/api/v1/agent/tasks/{task_id}/execute")
+    assert response.status_code == 200
+    assert response.json()["status"] == "running"
+    assert not any(row["tool_name"] == "get_time" for row in client.get("/api/v1/tools/history").json())
+
+
+def test_sync_agent_endpoint_completes_real_task_with_mocked_dispatch(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.models.entities import AgentTask
+
+    dispatched: list[str] = []
+    monkeypatch.setattr(
+        ToolRegistry,
+        "_dispatch",
+        lambda _registry, name, _arguments: dispatched.append(name) or {"time": "mocked local time"},
+    )
+    db_generator = app.dependency_overrides[get_db]()
+    db = next(db_generator)
+    try:
+        task = AgentTask(
+            objective="Read the local clock",
+            status="planned",
+            steps_json=json.dumps([
+                {
+                    "id": 1,
+                    "title": "Read the local clock",
+                    "tool": "get_time",
+                    "arguments": {},
+                    "status": "pending",
+                }
+            ]),
+        )
+        db.add(task)
+        db.commit()
+        task_id = task.id
+    finally:
+        db_generator.close()
+
+    response = client.post(f"/api/v1/agent/tasks/{task_id}/execute")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed"
+    assert response.json()["owner_id"] == "owner"
+    assert response.json()["agent_id"] == "orbit.generalist"
+    assert response.json()["registry_version"] == 1
+    assert response.json()["last_execution_id"]
+    assert json.loads(response.json()["steps_json"])[0]["status"] == "completed"
+    assert dispatched == ["get_time"]
+    registry_response = client.get("/api/v1/agent/registry")
+    assert registry_response.status_code == 200
+    assert registry_response.json()[0]["agent_id"] == "orbit.generalist"
+    execution_response = client.get(f"/api/v1/agent/tasks/{task_id}/executions")
+    assert execution_response.status_code == 200
+    assert execution_response.json()[0]["id"] == response.json()["last_execution_id"]
+    assert execution_response.json()[0]["task_id"] == task_id
+    assert execution_response.json()[0]["agent_id"] == "orbit.generalist"
 
 
 def test_email_freelance_social_video_pairing(client: TestClient) -> None:
