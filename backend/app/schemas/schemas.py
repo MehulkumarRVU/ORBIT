@@ -158,6 +158,7 @@ class ToolExecutionOut(ORMBase):
     output_json: str
     approval_status: str
     execution_status: str
+    agent_execution_id: str | None = None
     created_at: datetime
 
 
@@ -168,6 +169,7 @@ class AgentPlanRequest(BaseModel):
     objective: str = Field(min_length=3, max_length=2000)
     language: str = "en"
     agent_id: str = Field(default="orbit.generalist", min_length=3, max_length=100)
+    privacy_ceiling: Literal["local_only", "cloud_allowed"] = "local_only"
 
 
 class AgentTaskOut(ORMBase):
@@ -175,6 +177,8 @@ class AgentTaskOut(ORMBase):
     owner_id: str = "owner"
     agent_id: str = "orbit.generalist"
     registry_version: int = 1
+    definition_fingerprint: str = ""
+    privacy_ceiling: str = "local_only"
     last_execution_id: str | None = None
     objective: str
     status: str
@@ -196,6 +200,7 @@ class AgentDefinitionOut(BaseModel):
     preferred_model: str | None
     enabled: bool
     version: int
+    definition_fingerprint: str
     context_access: str
 
 
@@ -204,6 +209,8 @@ class AgentExecutionOut(ORMBase):
     owner_id: str
     agent_id: str
     registry_version: int
+    definition_fingerprint: str
+    privacy_ceiling: str
     parent_execution_id: str | None
     task_id: str
     job_id: str | None

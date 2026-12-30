@@ -35,6 +35,7 @@ class StubRouter(IntelligenceRouter):
         preference: str = "auto",
         model: str | None = None,
         is_private: bool = False,
+        privacy_ceiling: str = "cloud_allowed",
     ) -> RoutedResponse:
         return RoutedResponse(
             result=ProviderResult(
@@ -598,6 +599,8 @@ def test_security_models_preserve_existing_tables(test_env) -> None:
         "tool_executions",
         "agent_tasks",
         "agent_executions",
+        "agent_execution_checkpoints",
+        "agent_definition_versions",
         "email_drafts",
         "freelance_leads",
         "income_entries",

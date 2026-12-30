@@ -66,6 +66,7 @@ async def test_private_multilingual_request_stays_on_local_ollama_route() -> Non
         [{"role": "system", "content": "Respond in Hindi."}],
         preference="auto",
         is_private=True,
+        privacy_ceiling="local_only",
     )
 
     assert routed.result.provider == "ollama"

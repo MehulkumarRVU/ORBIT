@@ -192,7 +192,9 @@ class SocialService:
             },
             {"role": "user", "content": f"Topic: {req.topic}"},
         ]
-        routed = await self.router.generate_with_offline_fallback(messages, fallback_text=fallback)
+        routed = await self.router.generate_with_offline_fallback(
+            messages, fallback_text=fallback, privacy_ceiling="cloud_allowed"
+        )
         return self.create_post(
             SocialPostCreate(
                 platform=platform,

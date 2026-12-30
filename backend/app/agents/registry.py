@@ -1,13 +1,81 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Literal
+
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from app.models.entities import AgentDefinitionVersion
 
 
 KNOWN_TOOL_CATEGORIES = frozenset({"system", "desktop", "files", "developer", "utility"})
 KNOWN_CAPABILITIES = frozenset({"task.plan", *(f"tool.category.{category}" for category in KNOWN_TOOL_CATEGORIES)})
 AgentProviderPreference = Literal["local", "auto", "cloud"]
+PrivacyCeiling = Literal["local_only", "cloud_allowed"]
+
+
+def _definition_payload(definition: AgentDefinition) -> dict[str, object]:
+    """Canonical representation of every definition field that can affect behavior."""
+    return {
+        "fingerprint_schema": 1,
+        "agent_id": definition.agent_id,
+        "display_name": definition.display_name,
+        "description": definition.description,
+        "role": definition.role,
+        "capabilities": sorted(definition.capabilities),
+        "allowed_tool_categories": sorted(definition.allowed_tool_categories),
+        "provider_preference": definition.provider_preference,
+        "preferred_model": definition.preferred_model,
+        "enabled": definition.enabled,
+        "version": definition.version,
+        "context_access": definition.context_access,
+    }
+
+
+def definition_fingerprint(definition: AgentDefinition) -> str:
+    canonical = json.dumps(_definition_payload(definition), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def pin_definition_version(db: Session, definition: AgentDefinition) -> str:
+    """Persist an immutable ID/version fingerprint, rejecting changed contents."""
+    fingerprint = definition_fingerprint(definition)
+    definition_json = json.dumps(
+        _definition_payload(definition), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    db.execute(
+        sqlite_insert(AgentDefinitionVersion)
+        .values(
+            agent_id=definition.agent_id,
+            version=definition.version,
+            fingerprint=fingerprint,
+            definition_json=definition_json,
+        )
+        .on_conflict_do_nothing(index_elements=["agent_id", "version"])
+    )
+    pinned = db.scalar(
+        select(AgentDefinitionVersion).where(
+            AgentDefinitionVersion.agent_id == definition.agent_id,
+            AgentDefinitionVersion.version == definition.version,
+        )
+    )
+    db.commit()
+    if pinned is None or pinned.fingerprint != fingerprint or pinned.definition_json != definition_json:
+        raise PermissionError(
+            "Agent definition contents changed without an explicit registry version change."
+        )
+    return fingerprint
+
+
+def intersect_privacy_ceilings(parent: PrivacyCeiling, child: PrivacyCeiling) -> PrivacyCeiling:
+    if parent not in {"local_only", "cloud_allowed"} or child not in {"local_only", "cloud_allowed"}:
+        raise PermissionError("Privacy ceiling is missing or invalid.")
+    return "local_only" if "local_only" in {parent, child} else "cloud_allowed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,12 +131,14 @@ class AgentExecutionContext:
     owner_id: str
     agent_id: str
     registry_version: int
+    definition_fingerprint: str
     parent_execution_id: str | None
     task_id: str
     execution_id: str
     allowed_tool_categories: frozenset[str]
     provider_preference: AgentProviderPreference
     preferred_model: str | None
+    privacy_ceiling: PrivacyCeiling
     context_access: Literal["none"] = "none"
 
 
@@ -77,12 +147,14 @@ class EffectiveAgentPermissions:
     capabilities: frozenset[str]
     allowed_tool_categories: frozenset[str]
     provider_preference: AgentProviderPreference
+    privacy_ceiling: PrivacyCeiling
 
 
 def intersect_agent_permissions(
     parent_capabilities: frozenset[str],
     parent_provider_preference: AgentProviderPreference,
     child: AgentDefinition,
+    parent_privacy_ceiling: PrivacyCeiling = "local_only",
 ) -> EffectiveAgentPermissions:
     """Reduce a child to capabilities and privacy routing allowed by its parent."""
     effective = parent_capabilities.intersection(child.capabilities)
@@ -96,7 +168,18 @@ def intersect_agent_permissions(
         provider_preference = "cloud"
     else:
         provider_preference = "auto"
-    return EffectiveAgentPermissions(effective, categories, provider_preference)
+    parent_ceiling = (
+        "local_only"
+        if parent_provider_preference == "local"
+        else parent_privacy_ceiling
+    )
+    child_privacy: PrivacyCeiling = "local_only" if child.provider_preference == "local" else "cloud_allowed"
+    return EffectiveAgentPermissions(
+        effective,
+        categories,
+        provider_preference,
+        intersect_privacy_ceilings(parent_ceiling, child_privacy),
+    )
 
 
 DEFAULT_AGENT_DEFINITIONS = (

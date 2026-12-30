@@ -122,7 +122,9 @@ class EmailService:
                 ),
             },
         ]
-        routed = await self.router.generate_with_offline_fallback(messages, fallback_text=fallback)
+        routed = await self.router.generate_with_offline_fallback(
+            messages, fallback_text=fallback, privacy_ceiling="cloud_allowed"
+        )
         raw = routed.result.text.strip()
 
         subject = f"Re: {req.purpose[:60]}"

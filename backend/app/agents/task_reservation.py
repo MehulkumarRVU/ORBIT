@@ -59,8 +59,14 @@ def reserve_agent_task(
     owner_id: str,
     *,
     lease_seconds: int = 120,
+    lease_expires_at: datetime | None = None,
 ) -> AgentTaskReservation | None:
     now = utcnow()
+    requested_expiry = now + timedelta(seconds=lease_seconds)
+    if lease_expires_at is not None:
+        requested_expiry = min(requested_expiry, lease_expires_at)
+    if requested_expiry <= now:
+        return None
     token = str(uuid4())
     result = db.execute(
         update(AgentTask)
@@ -80,7 +86,7 @@ def reserve_agent_task(
             execution_owner_id=owner_id,
             execution_token=token,
             execution_generation=AgentTask.execution_generation + 1,
-            execution_lease_expires_at=now + timedelta(seconds=lease_seconds),
+            execution_lease_expires_at=requested_expiry,
             updated_at=now,
         )
     )
@@ -102,7 +108,12 @@ def reserve_agent_task(
     return reservation
 
 
-def release_agent_task(db: Session, reservation: AgentTaskReservation) -> bool:
+def release_agent_task(
+    db: Session,
+    reservation: AgentTaskReservation,
+    *,
+    preserve_status: bool = False,
+) -> bool:
     current = db.get(AgentTask, reservation.task_id, populate_existing=True)
     if (
         current is not None
@@ -111,8 +122,11 @@ def release_agent_task(db: Session, reservation: AgentTaskReservation) -> bool:
         and current.execution_generation == reservation.generation
         and current.status == "running"
     ):
-        current.status = "failed"
-        current.result_summary = "Execution ended before a terminal result was committed; inspect side effects before retrying."
+        if preserve_status:
+            current.status = "planned"
+        else:
+            current.status = "failed"
+            current.result_summary = "Execution ended before a terminal result was committed; inspect side effects before retrying."
     result = db.execute(
         update(AgentTask)
         .where(

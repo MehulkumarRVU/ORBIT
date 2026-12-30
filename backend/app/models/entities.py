@@ -104,6 +104,18 @@ class Memory(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class AgentDefinitionVersion(Base):
+    """Immutable persisted fingerprint for one controlled agent ID/version."""
+
+    __tablename__ = "agent_definition_versions"
+
+    agent_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    definition_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class ToolExecution(Base):
     __tablename__ = "tool_executions"
 
@@ -113,6 +125,12 @@ class ToolExecution(Base):
     output_json: Mapped[str] = mapped_column(Text, default="{}")
     approval_status: Mapped[str] = mapped_column(String(30), default="auto")  # auto | pending | approved | denied
     execution_status: Mapped[str] = mapped_column(String(30), default="success")  # success | failed | blocked
+    agent_execution_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("agent_executions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
@@ -123,6 +141,8 @@ class AgentTask(Base):
     owner_id: Mapped[str] = mapped_column(String(80), default="owner", server_default=text("'owner'"), index=True)
     agent_id: Mapped[str] = mapped_column(String(100), default="orbit.generalist", server_default=text("'orbit.generalist'"), index=True)
     registry_version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+    definition_fingerprint: Mapped[str] = mapped_column(String(64), default="", server_default=text("''"))
+    privacy_ceiling: Mapped[str] = mapped_column(String(20), default="local_only", server_default=text("'local_only'"))
     objective: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="planned", index=True)  # planned | awaiting_approval | running | completed | failed
     steps_json: Mapped[str] = mapped_column(Text, default="[]")
@@ -138,21 +158,55 @@ class AgentTask(Base):
 
 
 class AgentExecution(Base):
-    """Persisted identity for one actual synchronous or background agent run."""
+    """Persisted logical identity for one synchronous or background agent run."""
 
     __tablename__ = "agent_executions"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     owner_id: Mapped[str] = mapped_column(String(80), index=True)
     agent_id: Mapped[str] = mapped_column(String(100), index=True)
     registry_version: Mapped[int] = mapped_column(Integer)
+    definition_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    privacy_ceiling: Mapped[str] = mapped_column(String(20), default="local_only")
     parent_execution_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     task_id: Mapped[str] = mapped_column(String(36), index=True)
     job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(20), default="running", index=True)
+    checkpoint_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    ownership_generation: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     error_classification: Mapped[str] = mapped_column(String(60), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgentExecutionCheckpoint(Base):
+    """Append-only cursor for safely resuming one logical agent execution."""
+
+    __tablename__ = "agent_execution_checkpoints"
+    __table_args__ = (
+        Index("uq_agent_execution_checkpoint_version", "execution_id", "version", unique=True),
+        Index("ix_agent_execution_checkpoint_owner_job", "owner_id", "job_id", "execution_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("background_jobs.id", ondelete="RESTRICT"), index=True
+    )
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), index=True
+    )
+    version: Mapped[int] = mapped_column(Integer)
+    ownership_generation: Mapped[int] = mapped_column(Integer)
+    reservation_generation: Mapped[int] = mapped_column(Integer)
+    phase: Mapped[str] = mapped_column(String(30))  # ready | attempt_started | dispatching | step_completed | terminal
+    next_step_index: Mapped[int] = mapped_column(Integer, default=0)
+    active_step_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    task_steps_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
 
 
 class BackgroundJob(Base):
@@ -186,7 +240,7 @@ class BackgroundJob(Base):
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     cancellation_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     worker_token: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     ownership_generation: Mapped[int] = mapped_column(Integer, default=0)

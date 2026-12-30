@@ -443,3 +443,76 @@ Phase 2 references: [sherpa-onnx PyPI metadata](https://pypi.org/pypi/sherpa-onn
 - Medium known limitation: `auto` planner routing can fall back to configured cloud inference; establish persisted local/cloud privacy ceilings before sharing context with child agents.
 - Low finding: individual ToolExecution audit rows do not directly reference AgentExecution. Add correlation before delegated per-step audit is required.
 - No critical or high finding was confirmed. P2.2.4.4 delegation and P2.2.4.4 implementation were not started.
+
+## P2.2.4.3.1 — Registry and privacy remediation
+
+**Status:** Implemented; verification complete. Awaiting review. Delegation remains unimplemented.
+
+- Added canonical SHA-256 agent definition fingerprints and an immutable SQLite ID/version ledger. AgentTask and AgentExecution persist fingerprints; changed contents under the same version are rejected. Legacy tasks without a reconstructable fingerprint remain readable but fail closed for execution and require re-planning.
+- Persisted `local_only` / `cloud_allowed` ceilings on plans and executions. New plans default to local-only. The provider router enforces the ceiling at dispatch; local-only prevents `auto` cloud fallback, private conversation routing remains local, and missing/unknown metadata fails closed.
+- Added nullable `ToolExecution.agent_execution_id` foreign-key linkage and index. Synchronous/background tool attempts carry validated server-side execution identity; existing audit rows remain unlinked and append-only.
+- Backend: 131 passed. Desktop: 18 passed across 3 files. TypeScript and production build passed. Migration probes used disposable SQLite databases. Pytest emitted a non-fatal cache permission warning.
+- Full details: `docs/audits/P2_2_4_3_1_REMEDIATION.md`.
+- No changes staged, committed, pushed, or discarded. P2.2.4.4 was not started.
+- Current gate: wait for independent review and approval of P2.2.4.3.1 before any P2.2.4.4 delegation work.
+
+## P2.2.4.3.1 — Independent verification outcome
+
+**Recommendation: CONDITIONAL APPROVAL** for the single-owner, single-process scope. No critical, high, or medium findings were confirmed. Low finding L-01: `ToolExecution.agent_execution_id` declares `ON DELETE SET NULL`, but the append-only update trigger blocks the FK action, so deleting a linked AgentExecution fails and preserves the link. This does not block delegation if execution rows remain retained; it blocks any deletion/pruning feature until behavior is aligned/documented. Full evidence: `docs/audits/P2_2_4_3_1_INDEPENDENT_VERIFICATION.md`.
+
+Verification: backend 131 passed; desktop 18 passed across 3 files; TypeScript and production build passed; `git diff --check` passed. One non-fatal pytest cache-write warning and Git environment warnings were observed. No staging, commit, push, source edits, or delegation work occurred during the review.
+
+Next gate: user approval of the independent verification. P2.2.4.4 remains unauthorized.
+
+## P2.2.4.4 — Multi-agent delegation architecture audit
+
+**Status:** Architecture audit and design documents completed. Delegation is not implemented and remains disabled pending explicit approval of the design and separately authorized implementation milestones.
+
+- Inspected the controlled versioned agent registry, AgentTask/AgentExecution lifecycle, ToolRegistry/SecurityAuthority, provider privacy boundary, SQLite job service/worker and fencing, task reservations, approvals, cancellation/recovery, audit linkage, API, and current desktop agent UI.
+- Confirmed ORBIT remains a single-agent sequential executor. It has no canonical parent-child delegation edge, durable parent wait/resume state, step checkpoint/resume contract, durable child approval wait, child context grant, or tree cancellation.
+- Recommended a canonical owner-scoped `AgentDelegation` edge, server-derived parent identity, immutable child definition pinning, transactional/idempotent child admission, strict permission and privacy intersections, and sequential child execution on the current SQLite worker. No Redis, Celery, parallel inference, or additional provider is proposed.
+- Parent work must yield its job lease and task reservation while a child runs. Durable checkpoints, non-claimable waiting states, child-bound approvals, and restart reconciliation are prerequisites before delegation can be enabled.
+- Preserve append-only ToolExecution audit linkage and retain AgentExecution history; deletion/pruning remains incompatible with the existing trigger behavior.
+- Proposed bounded limits and a staged future implementation sequence are design values only and require policy review.
+- Full documents: `docs/audits/P2_2_4_4_MULTI_AGENT_DELEGATION_AUDIT.md`, `docs/audits/P2_2_4_4_MULTI_AGENT_DELEGATION_ARCHITECTURE.md`, and `docs/audits/P2_2_4_4_MULTI_AGENT_DELEGATION_SECURITY_REVIEW.md`.
+- No application source, schema, migration, test, or dependency changes were made for this audit. Existing uncommitted P2.2.4.3.1 changes were preserved. Nothing was staged, committed, or pushed.
+- **Next gate:** obtain explicit approval of this architecture before any implementation. P2.2.4.5 has not started.
+
+## P2.2.4.4.1 — Independent architecture review
+
+**Verdict: CONDITIONAL APPROVAL of the sequential SQLite architecture direction only. Implementation is blocked pending design revision and explicit approval.**
+
+- Independent read-only review compared the P2.2.4.4 documents against the current orchestrator, worker, fencing, task reservation, registry, provider privacy boundary, ToolRegistry/SecurityAuthority, approval models, audit linkage, and earlier P2.2 reliability/security reports.
+- High blockers: (1) stable logical AgentExecution identity and checkpoint semantics across parent resume are unresolved; (2) parent job lease, AgentTask reservation, checkpoint, wait transition, and child eligibility need one atomic safe yield boundary; (3) the complete parent/child/edge/job/task/execution state-transition matrix and CAS race winners are unspecified.
+- Medium design issues: define one-step/multi-child idempotency shape; stable root identity and nested limit accounting; exactly-once DailyPolicyLimit charging for duplicate requests; approval-safe child execution ordering; and context-grant snapshot/revocation semantics.
+- The proposed permission/privacy intersections, server-derived identity, sequential worker use, additive lineage design, and append-only audit retention are compatible in direction, provided they are implemented at dispatch and all owner/fence/approval checks remain mandatory.
+- Review report: `docs/audits/P2_2_4_4_1_INDEPENDENT_ARCHITECTURE_REVIEW.md`.
+- No application source, schema, migration, test, or dependency changes were made. Existing uncommitted work was preserved; nothing was staged, committed, or pushed. No delegation implementation began.
+- **Next gate:** revise the architecture to resolve H-01 through H-03, then obtain explicit approval before implementation. P2.2.4.5 remains unstarted.
+
+## P2.2.4.4.2 — Delegation architecture blocker resolution
+
+**Status:** Design correction completed; delegation remains unimplemented and awaits explicit approval.
+
+- Resolved H-01 with one stable `AgentExecution` per logical task across worker attempts and lease generations, separate append-only attempt identities, monotonic append-only checkpoint revisions, an exact resume marker, and fail-closed handling for a `dispatching` checkpoint with uncertain side effects.
+- Resolved H-02 with a single SQLite `BEGIN IMMEDIATE` parent-yield transaction that validates job and task fences, persists the checkpoint, creates child records, moves the parent to waiting, clears the matching parent lease/reservation, and exposes queued children only at commit. The design requires heartbeat renewal of job and task leases to become one transaction before implementation.
+- Resolved H-03 with parent/child lifecycle transitions, CAS predicates, terminal precedence, and crash/race outcomes. `recovery_required` is nonclaimable; only a proven-safe checkpoint can return to queued execution.
+- Closed medium design questions with deterministic ordered child batches and request hashes; immutable root-scoped nested limits; a five-child/day delegation budget charged transactionally with no post-commit refunds; exact child-run approval binding; and context-grant revalidation/revocation semantics.
+- Proposed conservative ceilings: depth 2, 3 children per parent, 8 descendants and active jobs per root, one active inference, 5 new child executions per owner/day, 300-second child execution, 600-second parent wait, 300-second approval wait, 900-second root deadline, 4,000-character input/context and 2,000-character child result.
+- Full design and transition matrix: `docs/audits/P2_2_4_4_2_DELEGATION_DESIGN_REMEDIATION.md`.
+- No application source, schema, migration, test, or dependency changes were made. Existing uncommitted work was preserved; nothing was staged, committed, or pushed.
+- **Next gate:** explicit approval of this design before the first checkpoint/yield implementation milestone. P2.2.4.5 has not started.
+
+## P2.2.4.5 — Durable execution foundation
+
+**Status:** Implemented and regression-tested. Child delegation remains unimplemented and disabled. This is not a production-readiness claim.
+
+- Background heartbeat now renews the job lease and matching AgentTask reservation in one SQLite `BEGIN IMMEDIATE` transaction, using one shared expiry and owner/token/generation/live-lease CAS checks. Either both rows renew or both updates roll back; transient storage errors fence further dispatch.
+- A background AgentTask retains one logical `AgentExecution` ID across worker attempts. New append-only `AgentExecutionCheckpoint` records persist a monotonic version, phase, step cursor, task digest, owner/job/task/execution IDs, and job/reservation generations. SQLite triggers reject checkpoint update/delete.
+- Background orchestration checkpoints step intent before dispatch and persists step completion plus cursor after a returned result. Recovery resumes the same execution only from a valid `ready`, `attempt_started`, or `step_completed` checkpoint. An unresolved `dispatching` checkpoint is marked uncertain and never automatically replayed.
+- Added isolated tests for atomic renewal/rollback, transient DB failure, stale generation, checkpoint append-only/order, duplicate resume, cancellation/Emergency Stop recovery, and a real JobWorker/AgentOrchestrator resume after a committed step checkpoint. Migration tests verify additive/idempotent columns/table while preserving legacy records.
+- Verification: backend **142 passed** (`python -m pytest -p no:cacheprovider -q`); desktop **18 passed across 3 files** (`npm.cmd test`); TypeScript check and production build passed (`npm.cmd run build`); `git diff --check` passed. Tests used disposable SQLite files; no production DB or live external action was exercised.
+- Report: `docs/audits/P2_2_4_5_DURABLE_EXECUTION_FOUNDATION.md`. README and TECH describe checkpoint/recovery semantics and the uncertainty boundary.
+- Known limits: synchronous Python/OS/provider operations cannot be forcibly rolled back; unresolved external effects fail closed. Legacy executions without valid checkpoint history are not resumed. Durable human approval waiting and delegation remain absent. Only the documented single-process SQLite worker scope is supported.
+- Existing uncommitted P2.2.4.3.1 work was preserved. No files were staged, committed, or pushed.
+- **Next gate:** review this foundation before authorizing any child-agent delegation work. P2.2.4.5 does not enable delegation.

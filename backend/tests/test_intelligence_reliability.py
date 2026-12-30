@@ -27,7 +27,7 @@ async def test_auto_prefers_ollama_without_contacting_configured_cloud() -> None
     router.local.generate = AsyncMock(return_value=_result("local", "ollama"))
     router.cloud.generate = AsyncMock(return_value=_result("cloud", "openai_compatible"))
 
-    routed = await router.generate(MESSAGES, preference="auto")
+    routed = await router.generate(MESSAGES, preference="auto", privacy_ceiling="cloud_allowed")
 
     assert routed.result.text == "local"
     assert routed.fallback_used is False
@@ -43,7 +43,7 @@ async def test_auto_falls_back_to_cloud_only_after_local_failure() -> None:
     router.local.generate = AsyncMock(side_effect=AIProviderError("local unavailable"))
     router.cloud.generate = AsyncMock(return_value=_result("cloud", "openai_compatible"))
 
-    routed = await router.generate(MESSAGES, preference="auto")
+    routed = await router.generate(MESSAGES, preference="auto", privacy_ceiling="cloud_allowed")
 
     assert routed.result.provider == "openai_compatible"
     assert routed.fallback_used is True
@@ -58,7 +58,7 @@ async def test_explicit_cloud_failure_falls_back_to_local() -> None:
     router.local.generate = AsyncMock(return_value=_result("local", "ollama"))
     router.cloud.generate = AsyncMock(side_effect=AIProviderError("cloud unavailable"))
 
-    routed = await router.generate(MESSAGES, preference="cloud")
+    routed = await router.generate(MESSAGES, preference="cloud", privacy_ceiling="cloud_allowed")
 
     assert routed.result.provider == "ollama"
     assert routed.fallback_used is True
@@ -74,7 +74,7 @@ async def test_private_cloud_preference_is_overridden_to_local() -> None:
     router.local.generate = AsyncMock(return_value=_result("private local", "ollama"))
     router.cloud.generate = AsyncMock(return_value=_result("cloud leak", "openai_compatible"))
 
-    routed = await router.generate(MESSAGES, preference="cloud", is_private=True)
+    routed = await router.generate(MESSAGES, preference="cloud", is_private=True, privacy_ceiling="cloud_allowed")
 
     assert routed.result.text == "private local"
     assert routed.fallback_used is False
@@ -87,7 +87,7 @@ async def test_unconfigured_explicit_cloud_reports_local_fallback() -> None:
     router = IntelligenceRouter(Settings(cloud_provider="none"))
     router.local.generate = AsyncMock(return_value=_result("local", "ollama"))
 
-    routed = await router.generate(MESSAGES, preference="cloud")
+    routed = await router.generate(MESSAGES, preference="cloud", privacy_ceiling="cloud_allowed")
 
     assert routed.result.provider == "ollama"
     assert routed.fallback_used is True
@@ -105,6 +105,7 @@ async def test_all_provider_failures_return_explicit_offline_template_metadata()
         MESSAGES,
         fallback_text="Providers are offline.",
         preference="auto",
+        privacy_ceiling="cloud_allowed",
     )
 
     assert routed.result.text == "Providers are offline."

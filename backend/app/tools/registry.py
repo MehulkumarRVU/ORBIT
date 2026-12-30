@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.agents.registry import AgentExecutionContext
-from app.models.entities import ToolExecution
+from app.models.entities import AgentDefinitionVersion, AgentExecution, AgentTask, ToolExecution
 from app.schemas.schemas import ToolSpec
 from app.security.authority import SecurityAuthority
 from app.tools.execution_fence import ExecutionFence, ExecutionFenceLost
@@ -103,6 +103,7 @@ class ToolRegistry:
         output: dict[str, Any],
         approval_status: str,
         execution_status: str,
+        agent_execution_id: str | None = None,
     ) -> ToolExecution:
         safe_args = self.security.sanitize_audit_payload(args)
         safe_output = self.security.sanitize_audit_payload(output)
@@ -112,6 +113,7 @@ class ToolRegistry:
             output_json=json.dumps(safe_output, default=str),
             approval_status=approval_status,
             execution_status=execution_status,
+            agent_execution_id=agent_execution_id,
         )
         self.db.add(entry)
         self.db.commit()
@@ -130,13 +132,100 @@ class ToolRegistry:
     ) -> ToolExecution:
         _ = approved  # Explicitly never trust caller-supplied boolean for sensitive actions.
 
+        agent_execution_id: str | None = None
+        if agent_context is not None:
+            execution = self.db.scalar(
+                select(AgentExecution).where(
+                    AgentExecution.id == agent_context.execution_id,
+                    AgentExecution.owner_id == agent_context.owner_id,
+                    AgentExecution.agent_id == agent_context.agent_id,
+                    AgentExecution.registry_version == agent_context.registry_version,
+                    AgentExecution.definition_fingerprint == agent_context.definition_fingerprint,
+                    AgentExecution.privacy_ceiling == agent_context.privacy_ceiling,
+                    AgentExecution.task_id == agent_context.task_id,
+                )
+            )
+            task_is_current = self.db.scalar(
+                select(AgentTask).where(
+                    AgentTask.id == agent_context.task_id,
+                    AgentTask.owner_id == agent_context.owner_id,
+                    AgentTask.agent_id == agent_context.agent_id,
+                    AgentTask.registry_version == agent_context.registry_version,
+                    AgentTask.definition_fingerprint == agent_context.definition_fingerprint,
+                    AgentTask.privacy_ceiling == agent_context.privacy_ceiling,
+                    AgentTask.last_execution_id == agent_context.execution_id,
+                )
+            )
+            if execution is None:
+                return self._record(
+                    tool_name,
+                    arguments,
+                    {"error": "Agent execution identity is missing, stale, or invalid."},
+                    approval_status="denied",
+                    execution_status="blocked",
+                )
+            agent_execution_id = execution.id
+            if task_is_current is None:
+                return self._record(
+                    tool_name,
+                    arguments,
+                    {"error": "Agent task identity is stale or unavailable."},
+                    approval_status="denied",
+                    execution_status="blocked",
+                    agent_execution_id=agent_execution_id,
+                )
+            if execution.status != "running" or task_is_current.status != "running":
+                return self._record(
+                    tool_name,
+                    arguments,
+                    {"error": "Agent execution is no longer active."},
+                    approval_status="denied",
+                    execution_status="blocked",
+                    agent_execution_id=agent_execution_id,
+                )
+            pinned = self.db.get(
+                AgentDefinitionVersion,
+                (agent_context.agent_id, agent_context.registry_version),
+            )
+            try:
+                pinned_categories = frozenset(
+                    json.loads(pinned.definition_json)["allowed_tool_categories"]
+                ) if pinned is not None and pinned.fingerprint == agent_context.definition_fingerprint else frozenset()
+            except (KeyError, TypeError, json.JSONDecodeError):
+                pinned_categories = frozenset()
+            if (
+                agent_context.context_access != "none"
+                or agent_context.privacy_ceiling not in {"local_only", "cloud_allowed"}
+                or not agent_context.allowed_tool_categories <= pinned_categories
+            ):
+                return self._record(
+                    tool_name,
+                    arguments,
+                    {"error": "Agent execution permissions or privacy ceiling are invalid."},
+                    approval_status="denied",
+                    execution_status="blocked",
+                    agent_execution_id=agent_execution_id,
+                )
+
+        def record(
+            output: dict[str, Any],
+            approval_status: str,
+            execution_status: str,
+        ) -> ToolExecution:
+            return self._record(
+                tool_name,
+                arguments,
+                output,
+                approval_status=approval_status,
+                execution_status=execution_status,
+                agent_execution_id=agent_execution_id,
+            )
+
         if execution_fence is not None:
             try:
                 execution_fence()
             except ExecutionFenceLost:
-                return self._record(
-                    tool_name,
-                    arguments,
+                return record(
                     {"error": "Execution ownership was lost before authorization."},
                     approval_status="denied",
                     execution_status="blocked",
@@ -152,18 +241,14 @@ class ToolRegistry:
                 approval_id=approval_id,
                 allow_daily_policy=False,
             )
-            return self._record(
-                tool_name,
-                arguments,
+            return record(
                 {"error": decision.reason},
                 approval_status=decision.approval_status,
                 execution_status="blocked",
             )
 
         if agent_context is not None and spec.category not in agent_context.allowed_tool_categories:
-            return self._record(
-                tool_name,
-                arguments,
+            return record(
                 {"error": "Agent capability policy does not permit this tool category."},
                 approval_status="denied",
                 execution_status="blocked",
@@ -178,9 +263,7 @@ class ToolRegistry:
             approval_context=approval_context,
         )
         if not decision.allowed:
-            return self._record(
-                tool_name,
-                arguments,
+            return record(
                 {"error": decision.reason},
                 approval_status=decision.approval_status,
                 execution_status="blocked",
@@ -190,25 +273,19 @@ class ToolRegistry:
             if execution_fence is not None:
                 execution_fence()
             result = self._dispatch(tool_name, arguments)
-            return self._record(
-                tool_name,
-                arguments,
+            return record(
                 result,
                 approval_status=decision.approval_status,
                 execution_status="success",
             )
         except ExecutionFenceLost:
-            return self._record(
-                tool_name,
-                arguments,
+            return record(
                 {"error": "Execution ownership was lost before dispatch."},
                 approval_status="denied",
                 execution_status="blocked",
             )
         except Exception as exc:
-            return self._record(
-                tool_name,
-                arguments,
+            return record(
                 {"error": str(exc)},
                 approval_status=decision.approval_status,
                 execution_status="failed",

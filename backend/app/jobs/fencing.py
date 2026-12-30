@@ -5,12 +5,12 @@ from datetime import datetime, timedelta
 from time import monotonic
 from threading import Event
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.jobs.service import utcnow
-from app.models.entities import BackgroundJob
+from app.models.entities import AgentTask, BackgroundJob
 from app.tools.execution_fence import ExecutionCancelled, ExecutionFenceLost, ExecutionTimedOut
 
 
@@ -40,9 +40,17 @@ class JobLeaseFence:
         self.lost = Event()
         self.loss_reason = ""
         self._task_fence: Callable[[], None] | None = None
+        self._task_reservation: tuple[str, str, str, int] | None = None
 
     def bind_task_fence(self, task_fence: Callable[[], None] | None) -> None:
         self._task_fence = task_fence
+
+    def bind_task_reservation(self, reservation=None) -> None:
+        self._task_reservation = (
+            None
+            if reservation is None
+            else (reservation.task_id, reservation.owner_id, reservation.token, reservation.generation)
+        )
 
     def __call__(self) -> None:
         self.assert_owned()
@@ -63,10 +71,13 @@ class JobLeaseFence:
         if monotonic() >= self.deadline_monotonic:
             self.mark_lost("execution_timeout")
             raise ExecutionTimedOut("Job execution exceeded its configured time limit.")
-        now = utcnow()
-        lease_expires_at = now + timedelta(seconds=self.lease_seconds)
         try:
             with self.session_factory() as db:
+                # SQLite serializes this writer transaction before either lease is
+                # renewed. Compute the shared expiry only after acquiring it.
+                db.execute(text("BEGIN IMMEDIATE"))
+                now = utcnow()
+                lease_expires_at = now + timedelta(seconds=self.lease_seconds)
                 result = db.execute(
                     update(BackgroundJob)
                     .where(
@@ -80,8 +91,8 @@ class JobLeaseFence:
                     )
                     .values(lease_expires_at=lease_expires_at, updated_at=now)
                 )
-                db.commit()
                 if result.rowcount != 1:
+                    db.rollback()
                     cancellation_requested = db.scalar(
                         select(BackgroundJob.id).where(
                             BackgroundJob.id == self.job_id,
@@ -92,17 +103,40 @@ class JobLeaseFence:
                             BackgroundJob.cancellation_requested_at.is_not(None),
                         )
                     ) is not None
+                elif self._task_reservation is not None:
+                    task_id, task_owner_id, task_token, task_generation = self._task_reservation
+                    task_result = db.execute(
+                        update(AgentTask)
+                        .where(
+                            AgentTask.id == task_id,
+                            AgentTask.owner_id == task_owner_id,
+                            AgentTask.status == "running",
+                            AgentTask.execution_owner_id == task_owner_id,
+                            AgentTask.execution_token == task_token,
+                            AgentTask.execution_generation == task_generation,
+                            AgentTask.execution_lease_expires_at > now,
+                        )
+                        .values(execution_lease_expires_at=lease_expires_at, updated_at=now)
+                    )
+                    if task_result.rowcount != 1:
+                        db.rollback()
+                        cancellation_requested = False
+                        result = None
+                    else:
+                        db.commit()
+                else:
+                    db.commit()
         except SQLAlchemyError as exc:
             self.mark_lost("database_error")
             raise ExecutionFenceLost("Unable to verify job ownership; action dispatch stopped.") from exc
-        if result.rowcount != 1:
+        if result is None or result.rowcount != 1:
             if cancellation_requested:
                 self.mark_lost("cancel_requested")
                 raise ExecutionCancelled("Owner cancellation reached a cooperative execution boundary.")
-            self.mark_lost("lease_or_generation_mismatch")
-            raise ExecutionFenceLost("Job lease or fencing generation is no longer current.")
+            self.mark_lost("lease_or_task_generation_mismatch")
+            raise ExecutionFenceLost("Job lease or AgentTask reservation is no longer current.")
         self.lease_expires_at = lease_expires_at
-        if self._task_fence is not None:
+        if self._task_fence is not None and self._task_reservation is None:
             try:
                 self._task_fence()
             except ExecutionFenceLost:

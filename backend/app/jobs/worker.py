@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -10,7 +11,7 @@ from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -18,7 +19,13 @@ from app.agents.orchestrator import AgentOrchestrator
 from app.intelligence.router import get_router
 from app.jobs.fencing import JobLeaseFence
 from app.jobs.service import _event, utcnow
-from app.models.entities import AgentExecution, AgentTask, BackgroundJob, BackgroundJobEvent
+from app.models.entities import (
+    AgentExecution,
+    AgentExecutionCheckpoint,
+    AgentTask,
+    BackgroundJob,
+    BackgroundJobEvent,
+)
 from app.tools.execution_fence import ExecutionCancelled, ExecutionFenceLost, ExecutionTimedOut
 
 logger = logging.getLogger("orbit.jobs")
@@ -220,10 +227,12 @@ class JobWorker:
                 batch_now = now or utcnow()
                 batch_count = 0
                 with self.session_factory() as db:
+                    db.execute(text("BEGIN IMMEDIATE"))
                     snapshots = list(db.execute(
                         select(
                             BackgroundJob.id, BackgroundJob.owner_id, BackgroundJob.job_type,
                             BackgroundJob.resource_key, BackgroundJob.ownership_generation,
+                            BackgroundJob.worker_token, BackgroundJob.lease_expires_at,
                             BackgroundJob.retry_safe, BackgroundJob.attempt_count, BackgroundJob.max_attempts,
                             BackgroundJob.cancellation_requested_at,
                         ).where(
@@ -235,12 +244,10 @@ class JobWorker:
                     if not snapshots:
                         db.rollback()
                         break
-                    for (job_id, owner_id, job_type, resource_key, generation, retry_safe,
+                    for (job_id, owner_id, job_type, resource_key, generation, worker_token, observed_expiry, retry_safe,
                          attempt_count, max_attempts, cancellation_requested_at) in snapshots:
                         safe_retry = retry_safe and attempt_count < min(max_attempts, self.max_attempts)
                         cancelled = cancellation_requested_at is not None
-                        target = "cancelled" if cancelled else ("retry_wait" if safe_retry else "failed")
-                        delay = self._retry_delay(attempt_count) if safe_retry and not cancelled else None
                         classification = "cancelled_after_lease_expiry" if cancelled else (
                             "lease_expired" if safe_retry else "lease_expired_unknown_outcome"
                         )
@@ -248,12 +255,115 @@ class JobWorker:
                             "Expired lease; declared-safe retry scheduled." if safe_retry else
                             "Worker stopped during execution; outcome may be uncertain and was not replayed."
                         )
+                        target = "cancelled" if cancelled else ("retry_wait" if safe_retry else "failed")
+                        agent_task: AgentTask | None = None
+                        agent_execution: AgentExecution | None = None
+                        agent_checkpoint: AgentExecutionCheckpoint | None = None
+                        if job_type == "agent_task_execution":
+                            agent_task = db.scalar(
+                                select(AgentTask).where(
+                                    AgentTask.id == resource_key,
+                                    AgentTask.owner_id == owner_id,
+                                )
+                            )
+                            if agent_task is not None and agent_task.last_execution_id:
+                                agent_execution = db.scalar(
+                                    select(AgentExecution).where(
+                                        AgentExecution.id == agent_task.last_execution_id,
+                                        AgentExecution.owner_id == owner_id,
+                                        AgentExecution.task_id == resource_key,
+                                        AgentExecution.job_id == job_id,
+                                    )
+                                )
+                                if agent_execution is not None:
+                                    agent_checkpoint = db.scalar(
+                                        select(AgentExecutionCheckpoint)
+                                        .where(
+                                            AgentExecutionCheckpoint.execution_id == agent_execution.id,
+                                            AgentExecutionCheckpoint.owner_id == owner_id,
+                                            AgentExecutionCheckpoint.job_id == job_id,
+                                            AgentExecutionCheckpoint.task_id == resource_key,
+                                        )
+                                        .order_by(AgentExecutionCheckpoint.version.desc())
+                                    )
+
+                            if (
+                                agent_task is not None
+                                and agent_execution is not None
+                                and agent_task.status == "completed"
+                                and agent_execution.status == "succeeded"
+                            ):
+                                target = "succeeded"
+                                classification = "recovered_completed_execution"
+                                summary = "Agent execution was already durably completed before worker interruption."
+                            else:
+                                safe_checkpoint = (
+                                    agent_execution is not None
+                                    and agent_checkpoint is not None
+                                    and agent_execution.status in {"running", "recovery_required"}
+                                    and agent_execution.agent_id == agent_task.agent_id
+                                    and agent_execution.registry_version == agent_task.registry_version
+                                    and agent_execution.checkpoint_version == agent_checkpoint.version
+                                    and agent_execution.ownership_generation <= generation
+                                    and agent_execution.definition_fingerprint
+                                    and agent_execution.definition_fingerprint == agent_task.definition_fingerprint
+                                    and agent_execution.privacy_ceiling == agent_task.privacy_ceiling
+                                    and agent_checkpoint.phase in {"ready", "attempt_started", "step_completed"}
+                                    and agent_checkpoint.task_steps_sha256
+                                    == hashlib.sha256((agent_task.steps_json or "[]").encode("utf-8")).hexdigest()
+                                    and agent_checkpoint.ownership_generation <= generation
+                                )
+                                no_execution_started = (
+                                    agent_task is not None
+                                    and agent_task.last_execution_id is None
+                                    and agent_task.status in {"planned", "running"}
+                                    and agent_task.execution_token is None
+                                )
+                                expired_task_reservation = (
+                                    agent_task is not None
+                                    and agent_task.status == "running"
+                                    and agent_task.execution_token is not None
+                                    and agent_task.execution_lease_expires_at is not None
+                                    and agent_task.execution_lease_expires_at <= batch_now
+                                )
+                                task_available = (
+                                    agent_task is not None
+                                    and (
+                                        agent_task.status in {"planned", "awaiting_approval"}
+                                        and agent_task.execution_token is None
+                                        or expired_task_reservation
+                                    )
+                                )
+                                can_resume = (
+                                    not cancelled
+                                    and task_available
+                                    and (no_execution_started or safe_checkpoint)
+                                    and attempt_count < min(max_attempts, self.max_attempts)
+                                )
+                                if cancelled:
+                                    target = "cancelled"
+                                elif can_resume:
+                                    target = "retry_wait"
+                                    classification = "checkpoint_resume_scheduled"
+                                    summary = "Expired worker claim will resume from the latest verified checkpoint."
+                                    safe_retry = True
+                                else:
+                                    target = "failed"
+                                    classification = (
+                                        "lease_expired_uncertain_checkpoint"
+                                        if agent_checkpoint is not None and agent_checkpoint.phase == "dispatching"
+                                        else "lease_expired_unknown_outcome"
+                                    )
+                                    summary = "Execution continuity could not be proven safe; no automatic replay was allowed."
+                        delay = self._retry_delay(attempt_count) if safe_retry and not cancelled else None
                         result = db.execute(
                             update(BackgroundJob)
                             .where(
                                 BackgroundJob.id == job_id,
                                 BackgroundJob.state == "running",
+                                BackgroundJob.worker_token == worker_token,
                                 BackgroundJob.ownership_generation == generation,
+                                BackgroundJob.lease_expires_at == observed_expiry,
                                 BackgroundJob.lease_expires_at <= batch_now,
                             (BackgroundJob.cancellation_requested_at.is_not(None)
                              if cancellation_requested_at is not None
@@ -270,40 +380,86 @@ class JobWorker:
                         if result.rowcount != 1:
                             continue
                         if job_type == "agent_task_execution":
-                            db.execute(
-                                update(AgentTask)
-                                .where(
-                                    AgentTask.id == resource_key,
-                                    AgentTask.status == "running",
-                                    AgentTask.execution_lease_expires_at <= batch_now,
+                            if (
+                                agent_task is not None
+                                and agent_task.execution_token is not None
+                                and agent_task.execution_lease_expires_at is not None
+                                and agent_task.execution_lease_expires_at <= batch_now
+                            ):
+                                task_target = "planned" if target == "retry_wait" else ("completed" if target == "succeeded" else target)
+                                task_changed = db.execute(
+                                    update(AgentTask)
+                                    .where(
+                                        AgentTask.id == resource_key,
+                                        AgentTask.owner_id == owner_id,
+                                        AgentTask.execution_owner_id == agent_task.execution_owner_id,
+                                        AgentTask.execution_token == agent_task.execution_token,
+                                        AgentTask.execution_generation == agent_task.execution_generation,
+                                        AgentTask.execution_lease_expires_at == agent_task.execution_lease_expires_at,
+                                    )
+                                    .values(
+                                        status=task_target,
+                                        requires_approval=False if target in {"failed", "cancelled"} else agent_task.requires_approval,
+                                        execution_owner_id=None,
+                                        execution_token=None,
+                                        execution_lease_expires_at=None,
+                                        updated_at=batch_now,
+                                        result_summary=(summary if target != "retry_wait" else agent_task.result_summary),
+                                    )
                                 )
-                                .values(
-                                    status="cancelled" if cancelled else "failed",
-                                    requires_approval=False,
-                                    execution_owner_id=None, execution_token=None,
-                                    execution_lease_expires_at=None, updated_at=batch_now,
-                                    result_summary=("Background execution was cancelled after its lease expired; "
-                                                    "already-started side effects may have an uncertain outcome." if cancelled else
-                                                    "Background execution lease expired. Outcome may be uncertain; "
-                                                    "inspect side effects and create a new task if needed."),
+                                if task_changed.rowcount != 1:
+                                    db.rollback()
+                                    raise SQLAlchemyError("AgentTask recovery CAS failed after job recovery CAS.")
+                            elif (
+                                agent_task is not None
+                                and agent_task.execution_token is None
+                                and target in {"failed", "cancelled"}
+                                and agent_task.status in {"planned", "awaiting_approval"}
+                            ):
+                                db.execute(
+                                    update(AgentTask)
+                                    .where(
+                                        AgentTask.id == resource_key,
+                                        AgentTask.owner_id == owner_id,
+                                        AgentTask.status == agent_task.status,
+                                        AgentTask.execution_token.is_(None),
+                                    )
+                                    .values(
+                                        status=target,
+                                        requires_approval=False,
+                                        updated_at=batch_now,
+                                        result_summary=summary,
+                                    )
                                 )
-                            )
-                            db.execute(
-                                update(AgentExecution)
-                                .where(
-                                    AgentExecution.task_id == resource_key,
-                                    AgentExecution.owner_id == owner_id,
-                                    AgentExecution.status == "running",
+                            if agent_execution is not None and target == "retry_wait":
+                                db.execute(
+                                    update(AgentExecution)
+                                    .where(
+                                        AgentExecution.id == agent_execution.id,
+                                        AgentExecution.owner_id == owner_id,
+                                        AgentExecution.checkpoint_version == agent_execution.checkpoint_version,
+                                        AgentExecution.status.in_(("running", "recovery_required")),
+                                    )
+                                    .values(status="recovery_required", completed_at=None, error_classification=classification)
                                 )
-                                .values(
-                                    status="cancelled" if cancelled else "failed",
-                                    error_classification=classification,
-                                    completed_at=batch_now,
+                            elif agent_execution is not None and target in {"failed", "cancelled"}:
+                                db.execute(
+                                    update(AgentExecution)
+                                    .where(
+                                        AgentExecution.id == agent_execution.id,
+                                        AgentExecution.owner_id == owner_id,
+                                        AgentExecution.status.in_(("running", "recovery_required")),
+                                    )
+                                    .values(status=target, error_classification=classification, completed_at=batch_now)
                                 )
-                            )
                         db.add(BackgroundJobEvent(
                             job_id=job_id, owner_id=owner_id,
-                            event_type="cancelled" if cancelled else ("lease_expired_retry" if safe_retry else "lease_expired_unknown_outcome"),
+                            event_type=(
+                                "cancelled" if target == "cancelled" else
+                                "recovered_completed" if target == "succeeded" else
+                                "lease_expired_retry" if target == "retry_wait" else
+                                "lease_expired_unknown_outcome"
+                            ),
                             detail=classification,
                         ))
                         batch_count += 1
@@ -551,6 +707,13 @@ class JobWorker:
         if isinstance(error, ExecutionFenceLost) or fence.lost.is_set():
             if not fence.lost.is_set():
                 fence.mark_lost("lease_or_task_fence_lost")
+            if job_type == "agent_task_execution" and fence.loss_reason in {
+                "database_error", "heartbeat_error", "checkpoint_database_error"
+            }:
+                # Ownership could not be established because storage failed. Leave
+                # the running claim for expiry recovery; never convert uncertainty
+                # into a stale worker's terminal write.
+                return
             now = utcnow()
             with self.session_factory() as db:
                 cancelled = db.execute(

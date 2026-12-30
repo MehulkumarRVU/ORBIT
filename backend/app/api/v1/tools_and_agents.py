@@ -5,7 +5,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.agents.orchestrator import AgentOrchestrator
-from app.agents.registry import get_agent_registry
+from app.agents.registry import definition_fingerprint, get_agent_registry
 from app.core.database import get_db
 from app.intelligence.router import get_router
 from app.jobs.service import JobConflictError, JobService, safe_job_summary
@@ -75,6 +75,7 @@ async def create_agent_plan(
             payload.objective,
             owner_id=stable_owner_id(actor),
             agent_id=payload.agent_id,
+            privacy_ceiling=payload.privacy_ceiling,
         )
     except (LookupError, PermissionError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -94,6 +95,7 @@ def list_agents(_actor: str = Depends(require_owner_auth)) -> list[AgentDefiniti
         preferred_model=item.preferred_model,
         enabled=item.enabled,
         version=item.version,
+        definition_fingerprint=definition_fingerprint(item),
         context_access=item.context_access,
     ) for item in get_agent_registry().list_enabled()]
 

@@ -105,6 +105,8 @@ def init_db(target_engine: Engine | None = None) -> None:
                 "owner_id": "VARCHAR(80) NOT NULL DEFAULT 'owner'",
                 "agent_id": "VARCHAR(100) NOT NULL DEFAULT 'orbit.generalist'",
                 "registry_version": "INTEGER NOT NULL DEFAULT 1",
+                "definition_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "privacy_ceiling": "VARCHAR(20) NOT NULL DEFAULT 'local_only'",
                 "execution_owner_id": "VARCHAR(80)",
                 "execution_token": "VARCHAR(80)",
                 "execution_generation": "INTEGER NOT NULL DEFAULT 0",
@@ -124,6 +126,74 @@ def init_db(target_engine: Engine | None = None) -> None:
             )
             connection.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_agent_tasks_execution_token ON agent_tasks (execution_token)"
+            )
+
+            execution_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(agent_executions)").all()
+            }
+            if "definition_fingerprint" not in execution_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_executions ADD COLUMN definition_fingerprint VARCHAR(64) NOT NULL DEFAULT ''"
+                )
+            if "privacy_ceiling" not in execution_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_executions ADD COLUMN privacy_ceiling VARCHAR(20) NOT NULL DEFAULT 'local_only'"
+                )
+            if "checkpoint_version" not in execution_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_executions ADD COLUMN checkpoint_version INTEGER NOT NULL DEFAULT 0"
+                )
+            if "ownership_generation" not in execution_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_executions ADD COLUMN ownership_generation INTEGER NOT NULL DEFAULT 0"
+                )
+            tool_execution_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(tool_executions)").all()
+            }
+            if "agent_execution_id" not in tool_execution_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE tool_executions ADD COLUMN agent_execution_id VARCHAR(36) "
+                    "REFERENCES agent_executions(id) ON DELETE SET NULL"
+                )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_tool_executions_agent_execution_id "
+                "ON tool_executions (agent_execution_id)"
+            )
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_execution_checkpoint_version "
+                "ON agent_execution_checkpoints (execution_id, version)"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_agent_execution_checkpoint_owner_job "
+                "ON agent_execution_checkpoints (owner_id, job_id, execution_id)"
+            )
+            connection.exec_driver_sql(
+                "CREATE TRIGGER IF NOT EXISTS agent_execution_checkpoints_no_update "
+                "BEFORE UPDATE ON agent_execution_checkpoints BEGIN "
+                "SELECT RAISE(ABORT, 'agent_execution_checkpoints is append-only'); END"
+            )
+            connection.exec_driver_sql(
+                "CREATE TRIGGER IF NOT EXISTS agent_execution_checkpoints_no_delete "
+                "BEFORE DELETE ON agent_execution_checkpoints BEGIN "
+                "SELECT RAISE(ABORT, 'agent_execution_checkpoints is append-only'); END"
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_definition_versions_no_update
+                BEFORE UPDATE ON agent_definition_versions
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_definition_versions is immutable');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_definition_versions_no_delete
+                BEFORE DELETE ON agent_definition_versions
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_definition_versions is immutable');
+                END
+                """
             )
 
             approval_columns = {

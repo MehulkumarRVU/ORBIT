@@ -112,7 +112,9 @@ class FreelanceService:
                 ),
             },
         ]
-        routed = await self.router.generate_with_offline_fallback(messages, fallback_text=fallback)
+        routed = await self.router.generate_with_offline_fallback(
+            messages, fallback_text=fallback, privacy_ceiling="cloud_allowed"
+        )
         text = routed.result.text
         output_decision = self.security.authorize(
             "proposal_draft",

@@ -56,11 +56,16 @@ class IntelligenceRouter:
         preference: str = "auto",
         model: str | None = None,
         is_private: bool = False,
+        privacy_ceiling: str | None = None,
     ) -> RoutedResponse:
         pref = preference.strip().lower()
 
-        # Private context is always local, even if a caller requests cloud routing.
-        if is_private:
+        if privacy_ceiling not in {"local_only", "cloud_allowed"}:
+            raise ValueError("Inference privacy ceiling is missing or invalid.")
+
+        # These are hard dispatch constraints, not planner hints. They override
+        # `auto` fallback and explicit cloud preference at the provider boundary.
+        if is_private or privacy_ceiling == "local_only":
             pref = "local"
 
         if pref == "cloud":
@@ -93,9 +98,16 @@ class IntelligenceRouter:
         preference: str = "auto",
         model: str | None = None,
         is_private: bool = False,
+        privacy_ceiling: str | None = None,
     ) -> RoutedResponse:
         try:
-            return await self.generate(messages, preference=preference, model=model, is_private=is_private)
+            return await self.generate(
+                messages,
+                preference=preference,
+                model=model,
+                is_private=is_private,
+                privacy_ceiling=privacy_ceiling,
+            )
         except AIProviderError as exc:
             logger.warning("All AI providers unavailable (%s); returning deterministic helper draft.", exc)
             return RoutedResponse(

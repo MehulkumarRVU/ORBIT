@@ -238,6 +238,7 @@ class ConversationService:
             preference="local" if effective_private else req.preference,
             model=req.model,
             is_private=effective_private,
+            privacy_ceiling="local_only" if local_only else "cloud_allowed",
         )
 
         assistant_msg = Message(

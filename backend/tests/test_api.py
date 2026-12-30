@@ -69,6 +69,7 @@ class StubRouter(IntelligenceRouter):
         preference: str = "auto",
         model: str | None = None,
         is_private: bool = False,
+        privacy_ceiling: str = "cloud_allowed",
     ) -> RoutedResponse:
         return RoutedResponse(
             result=ProviderResult(
@@ -94,6 +95,7 @@ class CapturingRouter(StubRouter):
         preference: str = "auto",
         model: str | None = None,
         is_private: bool = False,
+        privacy_ceiling: str = "cloud_allowed",
     ) -> RoutedResponse:
         self.messages = messages
         self.last_preference = preference
@@ -104,6 +106,7 @@ class CapturingRouter(StubRouter):
             preference=preference,
             model=model,
             is_private=is_private,
+            privacy_ceiling=privacy_ceiling,
         )
 
 
@@ -366,6 +369,12 @@ def test_tool_security_and_audit(client: TestClient) -> None:
     # Safe tool succeeds
     safe = client.post("/api/v1/tools/execute", json={"tool_name": "get_time"})
     assert safe.json()["execution_status"] == "success"
+    spoofed_link = client.post(
+        "/api/v1/tools/execute",
+        json={"tool_name": "get_time", "agent_execution_id": "00000000-0000-0000-0000-000000000001"},
+    )
+    assert spoofed_link.status_code == 200
+    assert spoofed_link.json()["agent_execution_id"] is None
 
     history = client.get("/api/v1/tools/history").json()
     assert len(history) >= 3
@@ -458,12 +467,14 @@ def test_agent_approval_request_binds_exact_task_and_step(client: TestClient) ->
 
 def test_sync_agent_endpoint_cannot_enter_a_task_reserved_for_background_work(client: TestClient) -> None:
     from app.agents.task_reservation import reserve_agent_task
+    from app.agents.registry import definition_fingerprint, get_agent_registry
     from app.models.entities import AgentTask
 
     db_generator = app.dependency_overrides[get_db]()
     db = next(db_generator)
     try:
         task = AgentTask(
+            definition_fingerprint=definition_fingerprint(get_agent_registry().resolve("orbit.generalist", 1)),
             objective="Get current time",
             status="planned",
             steps_json=json.dumps([
@@ -494,6 +505,7 @@ def test_sync_agent_endpoint_cannot_enter_a_task_reserved_for_background_work(cl
 def test_sync_agent_endpoint_completes_real_task_with_mocked_dispatch(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from app.agents.registry import definition_fingerprint, get_agent_registry
     from app.models.entities import AgentTask
 
     dispatched: list[str] = []
@@ -506,6 +518,7 @@ def test_sync_agent_endpoint_completes_real_task_with_mocked_dispatch(
     db = next(db_generator)
     try:
         task = AgentTask(
+            definition_fingerprint=definition_fingerprint(get_agent_registry().resolve("orbit.generalist", 1)),
             objective="Read the local clock",
             status="planned",
             steps_json=json.dumps([
@@ -531,17 +544,39 @@ def test_sync_agent_endpoint_completes_real_task_with_mocked_dispatch(
     assert response.json()["owner_id"] == "owner"
     assert response.json()["agent_id"] == "orbit.generalist"
     assert response.json()["registry_version"] == 1
+    assert response.json()["definition_fingerprint"]
+    assert response.json()["privacy_ceiling"] == "local_only"
     assert response.json()["last_execution_id"]
     assert json.loads(response.json()["steps_json"])[0]["status"] == "completed"
     assert dispatched == ["get_time"]
     registry_response = client.get("/api/v1/agent/registry")
     assert registry_response.status_code == 200
     assert registry_response.json()[0]["agent_id"] == "orbit.generalist"
+    assert len(registry_response.json()[0]["definition_fingerprint"]) == 64
     execution_response = client.get(f"/api/v1/agent/tasks/{task_id}/executions")
     assert execution_response.status_code == 200
     assert execution_response.json()[0]["id"] == response.json()["last_execution_id"]
     assert execution_response.json()[0]["task_id"] == task_id
     assert execution_response.json()[0]["agent_id"] == "orbit.generalist"
+
+
+def test_agent_plan_persists_explicit_privacy_ceiling_and_rejects_unknown_value(client: TestClient) -> None:
+    local_default = client.post("/api/v1/agent/plan", json={"objective": "Check local time"})
+    assert local_default.status_code == 201
+    assert local_default.json()["privacy_ceiling"] == "local_only"
+
+    cloud_opt_in = client.post(
+        "/api/v1/agent/plan",
+        json={"objective": "Draft a generic public description", "privacy_ceiling": "cloud_allowed"},
+    )
+    assert cloud_opt_in.status_code == 201
+    assert cloud_opt_in.json()["privacy_ceiling"] == "cloud_allowed"
+
+    invalid = client.post(
+        "/api/v1/agent/plan",
+        json={"objective": "Check local time", "privacy_ceiling": "unrestricted"},
+    )
+    assert invalid.status_code == 422
 
 
 def test_email_freelance_social_video_pairing(client: TestClient) -> None:

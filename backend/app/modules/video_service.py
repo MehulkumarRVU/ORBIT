@@ -197,7 +197,9 @@ class VideoService:
                 "content": f"Title: {project.title}\nTopic: {project.topic or project.title}",
             },
         ]
-        routed = await self.router.generate_with_offline_fallback(messages, fallback_text=fallback_script)
+        routed = await self.router.generate_with_offline_fallback(
+            messages, fallback_text=fallback_script, privacy_ceiling="cloud_allowed"
+        )
         output_decision = self.security.authorize(
             "video_script",
             resource_summary=f"video_project:{project.id}",
