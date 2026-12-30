@@ -20,7 +20,10 @@ router = APIRouter()
 
 
 @router.get("/tools", response_model=list[ToolSpec])
-def list_tools(db: Session = Depends(get_db)) -> list[ToolSpec]:
+def list_tools(
+    db: Session = Depends(get_db),
+    _actor: str = Depends(require_owner_auth),
+) -> list[ToolSpec]:
     return ToolRegistry(db).list_tools()
 
 
@@ -40,7 +43,10 @@ def execute_tool(
 
 
 @router.get("/tools/history", response_model=list[ToolExecutionOut])
-def tool_history(db: Session = Depends(get_db)) -> list[ToolExecutionOut]:
+def tool_history(
+    db: Session = Depends(get_db),
+    _actor: str = Depends(require_owner_auth),
+) -> list[ToolExecutionOut]:
     return [ToolExecutionOut.model_validate(row) for row in ToolRegistry(db).list_history()]
 
 

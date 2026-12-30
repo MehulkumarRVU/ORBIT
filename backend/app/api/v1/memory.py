@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -21,9 +21,15 @@ def list_memories(
 
 
 @router.post("", response_model=MemoryOut, status_code=201)
-def create_memory(payload: MemoryCreate, db: Session = Depends(get_db)) -> MemoryOut:
+def create_memory(
+    payload: MemoryCreate,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> MemoryOut:
     try:
-        return MemoryOut.model_validate(MemoryService(db).create_memory(payload))
+        result = MemoryService(db).upsert_memory(payload)
+        response.status_code = 201 if result.created else 200
+        return MemoryOut.model_validate(result.memory)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 

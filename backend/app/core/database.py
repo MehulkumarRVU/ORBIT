@@ -55,6 +55,33 @@ def init_db(target_engine: Engine | None = None) -> None:
             }
             if "token_hash" not in paired_device_columns:
                 connection.exec_driver_sql("ALTER TABLE paired_devices ADD COLUMN token_hash VARCHAR(64)")
+            memory_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(memories)").all()
+            }
+            additive_memory_columns = {
+                "memory_key": "VARCHAR(120)",
+                "source_conversation_id": "VARCHAR(36)",
+                "source_message_id": "VARCHAR(36)",
+                "updated_at": "DATETIME",
+            }
+            for column_name, column_type in additive_memory_columns.items():
+                if column_name not in memory_columns:
+                    connection.exec_driver_sql(f"ALTER TABLE memories ADD COLUMN {column_name} {column_type}")
+            connection.exec_driver_sql("UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL")
+            conversation_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(conversations)").all()
+            }
+            if "is_private" not in conversation_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE conversations ADD COLUMN is_private BOOLEAN NOT NULL DEFAULT 0"
+                )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_conversations_is_private ON conversations (is_private)"
+            )
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_memories_type_key_private "
+                "ON memories (memory_type, memory_key, is_private)"
+            )
             connection.exec_driver_sql(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_paired_devices_token_hash "
                 "ON paired_devices (token_hash)"

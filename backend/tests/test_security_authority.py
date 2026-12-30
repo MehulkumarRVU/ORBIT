@@ -188,12 +188,61 @@ def test_non_lockout_and_optional_token_auth(test_env, monkeypatch: pytest.Monke
     assert client.get("/api/v1/security/status").status_code == 401
     assert client.get("/api/v1/health").status_code == 200
     assert client.get("/api/v1/tools").status_code == 401
+    assert client.get("/api/v1/tools/history").status_code == 401
+    protected_read_paths = [
+        "/api/v1/conversations",
+        "/api/v1/memory",
+        "/api/v1/agent/tasks",
+        "/api/v1/email/drafts",
+        "/api/v1/freelance/leads",
+        "/api/v1/social/accounts",
+        "/api/v1/video/projects",
+        "/api/v1/pairing/devices",
+        "/api/v1/security/approvals",
+    ]
+    assert all(client.get(path).status_code == 401 for path in protected_read_paths)
+    assert client.post(
+        "/api/v1/security/approvals",
+        json={"action_type": "launch_app", "resource_summary": "tool:launch_app", "payload": {"app_name": "notepad"}},
+    ).status_code == 401
+    memory_payload = {
+        "memory_type": "preference",
+        "content": "Prefer local inference for private work",
+        "tags": "privacy",
+        "importance": 4,
+        "is_private": True,
+    }
+    assert client.post("/api/v1/memory", json=memory_payload).status_code == 401
+    owner_memory = client.post(
+        "/api/v1/memory",
+        json=memory_payload,
+        headers={"Authorization": "Bearer super-secret-owner-token"},
+    )
+    assert owner_memory.status_code == 201
+    memory_id = owner_memory.json()["id"]
+    assert client.patch(f"/api/v1/memory/{memory_id}", json={"content": "Unauthorized correction"}).status_code == 401
+    assert client.patch(
+        f"/api/v1/memory/{memory_id}",
+        json={"content": "Prefer verified local inference for private work"},
+        headers={"Authorization": "Bearer super-secret-owner-token"},
+    ).status_code == 200
     assert (
         client.get(
             "/api/v1/tools",
             headers={"X-Orbit-Token": "super-secret-owner-token"},
         ).status_code
         == 200
+    )
+    assert (
+        client.get(
+            "/api/v1/tools/history",
+            headers={"Authorization": "Bearer super-secret-owner-token"},
+        ).status_code
+        == 200
+    )
+    assert all(
+        client.get(path, headers={"Authorization": "Bearer super-secret-owner-token"}).status_code == 200
+        for path in protected_read_paths
     )
     assert client.post("/api/v1/security/resume", json={"confirm_resume": True}).status_code == 401
     assert (
@@ -219,12 +268,81 @@ def test_non_lockout_and_optional_token_auth(test_env, monkeypatch: pytest.Monke
         headers={"Authorization": "Bearer super-secret-owner-token"},
     )
     assert pairing.status_code == 201
+    pairing_token = pairing.json()["access_token"]
+    assert client.get(
+        "/api/v1/tools",
+        headers={"Authorization": f"Bearer {pairing_token}"},
+    ).status_code == 401
     verified = client.post(
         "/api/v1/pairing/verify",
-        json={"access_token": pairing.json()["access_token"]},
+        json={"access_token": pairing_token},
     )
     assert verified.status_code == 200
     assert verified.json()["device_id"] == pairing.json()["id"]
+
+
+def test_audit_records_redact_api_credentials_and_bearer_values(test_env) -> None:
+    client, _SM, _url, _eng = test_env
+    fake_credential = "sk-orbit-audit-test-0123456789abcdef"
+
+    response = client.post(
+        "/api/v1/tools/execute",
+        json={
+            "tool_name": "get_time",
+            "arguments": {
+                "api_key": fake_credential,
+                "nested": [{"ORBIT_API_TOKEN": fake_credential}],
+                "authorization": f"Bearer {fake_credential}",
+            },
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["execution_status"] == "success"
+    row = client.get("/api/v1/tools/history").json()[0]
+    assert fake_credential not in row["input_json"]
+    assert "[redacted]" in row["input_json"]
+
+    stopped = client.post(
+        "/api/v1/security/emergency-stop",
+        json={"reason": f"Credential test: Bearer {fake_credential}"},
+    )
+    assert stopped.status_code == 200
+    status = client.get("/api/v1/security/status").json()
+    assert fake_credential not in status["reason"]
+    history = client.get("/api/v1/tools/history").json()
+    assert all(fake_credential not in item["input_json"] + item["output_json"] for item in history)
+
+
+def test_approval_records_reject_credentials_and_redact_decision_notes(test_env) -> None:
+    client, _SM, _url, _eng = test_env
+    credential = "sk-orbit-approval-test-0123456789abcdef"
+    rejected = client.post(
+        "/api/v1/security/approvals",
+        json={
+            "action_type": "launch_app",
+            "resource_summary": "tool:launch_app",
+            "payload": {"app_name": "notepad", "api_key": credential},
+        },
+    )
+    assert rejected.status_code == 403
+    assert credential not in rejected.text
+
+    created = client.post(
+        "/api/v1/security/approvals",
+        json={
+            "action_type": "launch_app",
+            "resource_summary": "tool:launch_app",
+            "payload": {"app_name": "notepad"},
+        },
+    )
+    assert created.status_code == 201
+    approved = client.post(
+        f"/api/v1/security/approvals/{created.json()['id']}/approve",
+        json={"decision_note": f"Reviewed with Bearer {credential}"},
+    )
+    assert approved.status_code == 200
+    assert credential not in approved.json()["decision_note"]
+    assert "[redacted]" in approved.json()["decision_note"]
 
 
 def test_approval_binding_replay_tamper_and_expiry(test_env) -> None:

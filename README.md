@@ -4,9 +4,10 @@ A voice-first, privacy-first, hybrid local/cloud personal AI operating system fo
 
 ## Capabilities
 
-- **Command Center Chat & Voice** — Ambient JARVIS-inspired ORBIT HUD with English/Hindi voice input & output (Web Speech API) and hybrid AI routing (local Ollama + optional cloud).
-- **Persistent Personal Memory** — User-controlled long-term memory (facts, preferences, projects, notes) with CRUD, search, and importance scores.
+- **Command Center Chat & Voice** — ORBIT HUD with explicit English/Hindi push-to-talk, browser-managed speech recognition, cancellable chat responses and speech output, plus hybrid AI routing (local Ollama + optional cloud). Browser recognition may process audio outside ORBIT; local wake-word activation is not yet available.
+- **Persistent Personal Memory** — SQLite-backed categorized memory with explicit save intent, duplicate/correction handling, contextual lexical retrieval, provenance, and private-by-default extracted entries.
 - **Desktop Automation & Audit Log** — Allowlisted Windows app launcher, safe folder search, file inspection, project analyzer, and system telemetry.
+- **Audit Log Viewer** — Inspect the latest 50 audited tool and policy events, including status, approval result, sanitized inputs, and outputs.
 - **Agent Orchestrator** — Multi-step task planner with approval gates and execution tracking.
 - **Email Assistant** — AI drafting for emails, replies, and follow-ups with a safe approval outbox.
 - **Freelance & Client Finder Hub** — CRM lead pipeline, AI proposal/pitch generator, and side-income tracker.
@@ -55,6 +56,30 @@ cd apps/desktop
 npm test
 npm run build
 ```
+
+The backend suite uses temporary SQLite databases and mocked AI providers for hermetic tests. Desktop Vitest tests cover API-client errors/cancellation and voice helper behavior. The suite does not include browser/WebView end-to-end automation, physical microphone tests, or live cloud-provider tests; see [the P1.4 reliability review](docs/audits/P1_4_RELIABILITY_REVIEW.md) for the tested areas and limits.
+
+## Security model
+
+The backend binds to `127.0.0.1` in the documented launch commands. Without `ORBIT_API_TOKEN`, owner API access is restricted to loopback clients; when configured, protected `/api/v1` routes require the owner token. Health checks and pairing-token verification are narrow public exceptions. A paired-device token is not an owner API token.
+
+Sensitive actions pass through the backend `SecurityAuthority`: Red Zone actions are denied, and Yellow Zone actions require an exact, expiring, single-use approval or a bounded daily policy. The persistent Emergency Stop blocks new authorization and cancels queued work and outstanding approvals. Tool and policy events are append-only at the database application boundary, with credential-shaped fields redacted before audit storage. Windows app launching uses an explicit allowlist and does not expose arbitrary shell execution.
+
+Emergency Stop cannot reliably interrupt a side effect that has already started. The current shared owner token and loopback model is single-owner security, not multi-user identity or tenancy. See [the P0 security review](docs/audits/P0_SECURITY_REVIEW.md) for tested controls and remaining limits.
+
+## Language and speech support
+
+Text chat supports explicit English, Hindi, and Hinglish response instructions, plus heuristic auto-detection for those choices. Latin-script text defaults to English unless Hinglish markers are found; this does not distinguish English from other Latin-script languages. Conversation and memory text is stored as Unicode NFC. Auto-detection is not a language-identification model; unsupported scripts fall back to the current conversation language or English. Additional Indian languages are planned for evaluation, not currently supported.
+
+Language-specific prompts and fallback messages are covered by automated tests. Live model response quality has not been measured. The existing Web Speech recognition interface remains browser-managed and may process audio outside ORBIT; speech recognition for English, Hindi, Hinglish, or other languages has not been verified with an actual speech engine. Local ASR and wake-word detection remain paused under P1.1.
+
+## Persistent memory
+
+ORBIT saves conversational memory only when the user explicitly asks it to remember something, and only when memory is enabled in a non-private conversation. Such extracted memories are private by default and are included only in local inference context. Private conversations latch as private for their lifetime, are routed locally, and never trigger memory extraction. Memory search uses Unicode-aware lexical ranking in the existing SQLite database; it is not semantic/vector search and can miss paraphrases without shared terms. See [the P1.3 memory review](docs/audits/P1_3_MEMORY_REVIEW.md) for schema, privacy boundaries, tested behavior, and limitations.
+
+## Screen intelligence
+
+Screen capture and screenshot understanding are **not implemented**. The desktop does not currently request screen-sharing permission, capture screenshots, or send images to an AI provider. P2.1 is in audit/planning only; proposed functionality must remain user-triggered, single-frame, local-first, and read-only. See the [P2.1 audit](docs/audits/P2_1_SCREEN_INTELLIGENCE_AUDIT.md), [architecture proposal](docs/audits/P2_1_SCREEN_INTELLIGENCE_ARCHITECTURE.md), and [security review](docs/audits/P2_1_SCREEN_INTELLIGENCE_SECURITY_REVIEW.md).
 
 ## Documentation
 

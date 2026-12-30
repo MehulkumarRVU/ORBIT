@@ -59,18 +59,21 @@ class IntelligenceRouter:
     ) -> RoutedResponse:
         pref = preference.strip().lower()
 
-        # Privacy rule: never route private context to cloud unless explicitly requested
-        if is_private and pref == "auto":
+        # Private context is always local, even if a caller requests cloud routing.
+        if is_private:
             pref = "local"
 
-        if pref == "cloud" and self.cloud.is_configured:
-            try:
-                res = await self.cloud.generate(messages, model=model)
-                return RoutedResponse(result=res, fallback_used=False)
-            except AIProviderError as exc:
-                logger.warning("Cloud provider failed, falling back to local Ollama: %s", exc)
-                res = await self.local.generate(messages, model=None)
-                return RoutedResponse(result=res, fallback_used=True)
+        if pref == "cloud":
+            if self.cloud.is_configured:
+                try:
+                    res = await self.cloud.generate(messages, model=model)
+                    return RoutedResponse(result=res, fallback_used=False)
+                except AIProviderError as exc:
+                    logger.warning("Cloud provider failed, falling back to local Ollama: %s", exc)
+                    res = await self.local.generate(messages, model=None)
+                    return RoutedResponse(result=res, fallback_used=True)
+            res = await self.local.generate(messages, model=model)
+            return RoutedResponse(result=res, fallback_used=True)
 
         # Default: local-first
         try:

@@ -8,7 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models.entities import AgentTask, ApprovalRequest, SystemControlState, ToolExecution
-from app.security.zones import detect_red_zone_secret
+from app.security.zones import sanitize_sensitive_text
 
 GLOBAL_STATE_ID = "global"
 
@@ -50,11 +50,7 @@ def trigger_emergency_stop(
     state = ensure_control_state(db)
     state.mode = "emergency_stopped"
     normalized_reason = reason.strip()[:500]
-    state.reason = (
-        "Emergency Stop reason redacted (sensitive credential pattern detected)."
-        if detect_red_zone_secret(normalized_reason)
-        else normalized_reason
-    )
+    state.reason = sanitize_sensitive_text(normalized_reason)
     state.triggered_by = triggered_by.strip()[:120]
     state.triggered_at = now
 
@@ -108,11 +104,7 @@ def resume_operations(db: Session, reason: str, triggered_by: str = "owner") -> 
     state = ensure_control_state(db)
     state.mode = "active"
     normalized_reason = reason.strip()[:500]
-    state.reason = (
-        "Resume reason redacted (sensitive credential pattern detected)."
-        if detect_red_zone_secret(normalized_reason)
-        else normalized_reason
-    )
+    state.reason = sanitize_sensitive_text(normalized_reason)
     state.triggered_by = triggered_by.strip()[:120]
     state.resumed_at = now
 

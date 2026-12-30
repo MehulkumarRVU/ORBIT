@@ -18,6 +18,8 @@
 - [x] **Sprint 2 Task 1 — Emergency Stop, Policy Engine & Server-Side Approvals** — persistent global stop, centralized authorization, exact action/resource/payload approvals, atomic single-use approval/quota checks, and append-only audit logs
 - [x] **Sprint 2 Task 2 — Security Hardening** — removed shell launchers, safely opens Windows Settings, uses FFmpeg UTF-8 text files with expansion disabled, stores/verifies full pairing-token hashes, enforces configured `ORBIT_API_TOKEN`, and limits default file roots to the ORBIT workspace
 - [x] **Sprint 2 Task 4 — Desktop Safety UI and Integration Fixes** — configurable API base, in-memory Bearer authentication, backend-driven Emergency Stop and explicit resume, exact server-side approval UI, surfaced connection/auth errors, CommandView hook-order fix, and remediated frontend dependency advisories
+- [x] **Audit Log Viewer** — added a desktop view for the latest 50 append-only tool/policy events; tool catalog and audit-history endpoints are owner-authenticated when an API token is configured.
+- [x] **P0 Security Boundary Review** (`docs/audits/P0_SECURITY_REVIEW.md`) — verified tool and agent authorization, approval binding, owner authentication, append-only audit controls, Emergency Stop, atomic daily limits, and shell-free Windows allowlisting; closed credential retention in audit and approval records.
 - [x] Preserved all 12 pre-existing SQLite tables; added only `system_control_state`, `approval_requests`, and `daily_policy_limits`
 
 ## Sprint 2 — Milestone Status
@@ -33,6 +35,7 @@
 ## Verification Results
 
 - **Backend (`pytest -q`):** `24 passed` in `10.86s`; existing deprecation notices remain for the unset `pytest-asyncio` fixture-loop scope and Starlette's `httpx` TestClient integration.
+- **P0 verification:** Full backend suite `27 passed`; selected security/API regressions `27 passed`; desktop suite `6 passed`; standalone `npx tsc --noEmit` passed; production `npm run build` passed (TypeScript + Vite 6.4.6, 1,587 modules). Vite/esbuild required an authorized run outside the filesystem sandbox because config loading otherwise failed on parent-directory access. Native Tauri validation remains blocked by the separately documented Windows Code Integrity restriction.
 - **Sprint 2 Task 3 — Ollama:** Live requests to local `qwen2.5-coder:7b` returned English, Hinglish, and Hindi responses from `ollama` with `fallback_used=false`. Hindi response was inspected as Unicode (45 Devanagari codepoints), avoiding console-encoding ambiguity.
 - **Sprint 2 Task 3 — FFmpeg repair:** Implicit font discovery in the Windows FFmpeg build crashed with `3221225477` (`0xC0000005`) while Fontconfig reported its default config missing. The renderer now copies the locally installed `%WINDIR%\Fonts\Nirmala.ttc` into its temporary render directory and passes that relative `fontfile` to both `drawtext` filters; UTF-8 `textfile` input and `expansion=none` are preserved. Normal and special-character renders produced 5-second H.264 MP4s (1280x720; 12,349 and 15,935 bytes). `ffprobe`, full decode, and frame extraction all returned exit code 0. Extracted frames visibly showed the normal title and the literal special title `Orbit %{1+1};drawtext=text=INJECTED: 'नमस्ते' café`.
 - If title rendering fails but a canvas fallback can be generated, the project now remains `failed` and the log explicitly says that only a blank canvas was produced; missing local font files also fail explicitly.
@@ -140,9 +143,75 @@
 - No canonical remote, intended remote default branch, or base revision is recoverable from the available local metadata or public search. Therefore a local-versus-canonical-remote structure comparison could not be performed; conflicts and missing files cannot be determined. No remote API candidate was used to overwrite or alter local files.
 - Safe recovery recommendation: preserve this workspace and its loose Git objects. Ask the owner to supply/confirm the canonical GitHub URL and intended branch or revision, with authorized access if private. After separate approval, compare against a separate read-only clone or remote tree first, then plan any tracking repair without replacing this workspace. Do not initialize, add a remote, fetch, reset, stage, or prune the existing repository as part of this investigation.
 
-## Wake-Word Activation & New GitHub Repository Preparation
+## Current Workstream Status
 
-**Status:** Investigation and preparation only. Wake-word activation is not implemented. No microphone was opened, no model was downloaded, no dependency was installed, no repository/remote was created, and no files were staged, committed, pushed, or deleted.
+### P1.1 — Voice Foundation (implementation paused at local-runtime boundary)
+
+The owner authorized P1.1 and confirmed that no IT-approved native runtime route is available. Dependency-free improvements to the existing desktop speech path are implemented; local speech recognition and wake-word detection are **not complete**. P1.2 is independently authorized and documented below.
+
+- Added typed speech helpers for locale selection, final-result extraction, and actionable recognition failure messages.
+- Hardened the push-to-talk lifecycle: recognition instances are single-owner; stale callbacks are ignored; microphone start failures and browser permission/device/network errors are surfaced; starting the microphone cancels current TTS; cancelled/unmounted sessions close or stop capture.
+- Hardened speech output against stale `onend`/`onerror` callbacks after interruption.
+- Added `AbortSignal` support for chat requests and a desktop Cancel response control. Cancellation prevents the UI from treating an intentional abort as a backend outage; it cannot guarantee that already-started backend/provider computation stops immediately.
+- Added a visible disclosure that browser speech recognition may process audio outside ORBIT. The AI chat continues to use the existing selected privacy mode; Private remains the initial mode.
+- **Verification:** desktop tests `10 passed`; `npx tsc --noEmit` passed; production build passed (Vite 6.4.6, 1,588 modules). Vite/Vitest needed authorized execution outside the filesystem sandbox because sandboxed esbuild could not traverse to the workspace config.
+- **Unresolved:** speech recognition remains browser-managed and is not guaranteed local or quality-verified; native WebView/browser microphone, installed voice inventory, English/Hindi accuracy, long-session behavior, and actual cancellation timing were not hardware-tested. Wake-word detection and local ASR remain paused until IT supplies an approved native runtime route. No Code Integrity policy was bypassed, and no model/dependency was installed.
+
+Outstanding P1.1 requirements remain: approved local voice runtime; local ASR verification; wake-word detection; physical microphone testing; recognition quality testing; speech cancellation timing validation.
+
+P1.1 remains paused/incomplete until its local wake/ASR runtime gate and remaining voice acceptance checks are resolved. P1.2 proceeds independently as authorized.
+
+### P1.2 — Multilingual Intelligence
+
+**Implementation status:** Text-language handling implemented and verified; actual model-language quality remains unverified. P1.1 is still paused independently.
+
+- Added dependency-free language detection for English, Hindi with Devanagari Hindi markers, and heuristic Latin-script Hinglish. Explicit language selection overrides detection; unsupported/ambiguous auto input retains the conversation language or defaults to English.
+- Added language-specific system prompt instructions and localized offline fallback text. Effective language is returned in `ChatResponse`, stored on each conversation, and used for TTS locale selection.
+- Chat and memory text/tags are normalized to Unicode NFC at persistence boundaries; Unicode search and round-trip behavior are covered by tests. No schema migration or new dependency was needed.
+- Additional Indian languages are documented as planned only. Bengali/Assamese, Punjabi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam, and romanized variants have no implementation or quality claim.
+- **Verification:** backend suite `36 passed`; desktop suite `12 passed`; standalone TypeScript check passed; production frontend build passed (Vite 6.4.6, 1,588 modules). Tests use a hermetic stub router; actual Ollama/cloud response adherence and speech recognition were not tested.
+
+### P1.3 — Persistent Memory Intelligence
+
+**Implementation status:** Implemented and verified within the limits documented in `docs/audits/P1_3_MEMORY_REVIEW.md`. P1.1 remains paused/incomplete; P1.2 remains implemented with model/speech quality limits unchanged. P1.4 has not started.
+
+- Kept SQLite and added backward-compatible columns for stable memory keys, source conversation/message provenance, update timestamps, and persistent conversation privacy. Existing memory timestamps are backfilled; older conversations default to non-private because historical privacy cannot be reconstructed.
+- Added validated memory categories, Unicode NFC normalization, explicit user-directed extraction, duplicate merging, keyed correction of common facts/preferences, credential rejection, and retrieval ranking by lexical relevance with importance only as a small tie-breaker.
+- Private conversation status latches across turns and forces local routing. Extraction is skipped for private conversations; extracted memories are private by default and private entries are only eligible for local inference. Memory content is marked as untrusted context in the system prompt.
+- **Verification:** backend suite `43 passed`; desktop suite `12 passed`; standalone TypeScript check passed; production frontend build passed (Vite 6.4.6, 1,588 modules). Tests cover memory persistence/restart, Unicode, duplicates/corrections, relevance, secret rejection, privacy, API authentication/ownership, conversation privacy routing, legacy SQLite migration, and regression compatibility.
+- **Limitations:** lexical retrieval can miss paraphrases without overlapping terms; extraction and category/key detection are heuristic; no embedding model or semantic search is present. Legacy conversations cannot be retroactively classified private. No new dependency or external service was added.
+
+P1.3 is complete. P1.4 was completed under separate authorization and is recorded below.
+
+### P1.4 — Testing and Reliability
+
+**Implementation status:** Complete and verified within the limits documented in `docs/audits/P1_4_RELIABILITY_REVIEW.md`. P0 controls and P1.3 privacy boundaries remain in force. P1.1 remains paused/incomplete; P1.2 and P1.3 remain preserved.
+
+- Added hermetic AI routing/provider tests for Ollama-first behavior, local-to-cloud fallback, cloud-to-local fallback, private-route enforcement, unavailable provider reporting, empty model responses, local health failure, and credential-safe provider errors.
+- Added FastAPI lifespan startup/shutdown and startup-failure tests, plus a private chat provider-failure integration case that asserts an explicitly local offline response and fallback metadata.
+- Expanded desktop API reliability tests for disconnected backend recovery, interrupted response-body reads, and quiet cancellation. Existing voice helper tests cover recognition locale, final transcript filtering, failure mappings, TTS selection, and interruption states.
+- Hardened the router so private requests always override a cloud preference to local. Hardened cloud-provider error messages so exception details cannot expose Gemini query-string keys or configured URL credentials. Local-only offline responses no longer suggest cloud configuration as a remedy.
+- **Verification:** backend suite `55 passed`; desktop suite `14 passed`; TypeScript check passed; production build passed (Vite 6.4.6, 1,588 modules). Live local Ollama health and generation smoke checks passed; generation took about 40 seconds. No live cloud calls were made.
+- **Limits:** No browser/WebView end-to-end or native Tauri lifecycle tests are configured. Physical audio, speech quality/cancellation timing, live cloud calls, and sustained resource benchmarks remain external/hardware checks. One local text-only Ollama smoke request passed; vision and multilingual model quality remain unverified.
+
+P1.4 is complete after the final regression pass. Stop here pending approval; P2 has not begun.
+
+### P2.1 — Screen Intelligence (audit only)
+
+**Implementation status:** Audit and architecture/security proposal complete; screen intelligence remains **NOT IMPLEMENTED**. No application source code, dependencies, models, native permissions, or database schemas were changed for this audit. P2 implementation has not started.
+
+- Inspected the actual Tauri host/capability, desktop API, local/cloud provider implementations, conversation/memory persistence, tool allowlist, agent orchestration, SecurityAuthority, Emergency Stop, and test suites. No screenshot capture, OCR, image payload, or vision endpoint exists.
+- Live Ollama check: version `0.40.26`; models `qwen2.5-coder:latest` and `qwen2.5-coder:7b`; no vision model installed. A harmless text-only generation smoke response succeeded in about 40 seconds. Image inference, GPU offload, and vision quality were not tested.
+- Created `docs/audits/P2_1_SCREEN_INTELLIGENCE_AUDIT.md`, `P2_1_SCREEN_INTELLIGENCE_ARCHITECTURE.md`, and `P2_1_SCREEN_INTELLIGENCE_SECURITY_REVIEW.md`. Updated README and TECH to label this capability NOT IMPLEMENTED.
+- Proposed first path is one explicit OS-picker capture, local-only ephemeral inference, no image/visual summary persistence, no agent/tool execution, Emergency Stop checks, and no cloud fallback. Cloud vision remains disabled in the proposal’s first implementation.
+- **Model/runtime limits:** observed Ollama `0.40.26` is numerically above the registry-listed minimums for Gemma 3 and Qwen2.5-VL, but no image model has been pulled or tested. Candidate download sizes do not establish RAM needs or speed. Compare Qwen2.5-VL 3B and Moondream 1.8B on representative screen text before selecting.
+- **Verification:** source searches and focused repository inspection completed; official Ollama and Screen Capture API documentation checked. No application test was run because application source was not changed. No model/dependency was installed or downloaded. Existing Code Integrity restrictions were not bypassed.
+
+P2.1 remains an audit/proposal only. Stop and wait for explicit approval before implementation.
+
+## Voice and Wake-Word Audit — Prior Preparation Record
+
+**Status at the time of this preparation record:** Investigation only. Wake-word activation was not implemented. No microphone was opened, no model was downloaded, and no dependency was installed. Repository provenance findings are recorded below; no repository/remote was created, and no files were staged, committed, pushed, or deleted.
 
 ### Current voice implementation audit
 

@@ -44,6 +44,25 @@ def test_default_launcher_allowlist_excludes_shells_and_opens_settings_safely(
     assert result == {"launched": "settings", "executable": "ms-settings:"}
 
 
+def test_launcher_invokes_only_the_allowlisted_binary_without_a_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[tuple[list[str], dict[str, object]]] = []
+    monkeypatch.setattr(application_launcher.shutil, "which", lambda _binary: r"C:\Windows\System32\notepad.exe")
+    monkeypatch.setattr(
+        application_launcher.subprocess,
+        "Popen",
+        lambda command, **kwargs: launched.append((command, kwargs)),
+    )
+
+    result = application_launcher.launch_application("notepad")
+    assert result["launched"] == "notepad"
+    assert launched[0][0] == [r"C:\Windows\System32\notepad.exe"]
+    assert launched[0][1]["shell"] is False
+    with pytest.raises(ValueError):
+        application_launcher.launch_application("notepad.exe & calc.exe")
+
+
 def test_file_tools_default_only_to_orbit_workspace() -> None:
     settings = Settings(allowed_paths="")
     orbit_workspace = Path(__file__).resolve().parents[2]

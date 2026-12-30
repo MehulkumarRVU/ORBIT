@@ -9,7 +9,16 @@ from sqlalchemy.orm import Session
 from app.models.entities import ToolExecution
 from app.security.approvals import try_consume_daily_policy, verify_and_consume_approval
 from app.security.emergency_stop import is_emergency_stopped
-from app.security.zones import GREEN, RED, YELLOW, classify_action, detect_red_zone_secret
+from app.security.zones import (
+    GREEN,
+    RED,
+    YELLOW,
+    classify_action,
+    contains_sensitive_credential,
+    detect_red_zone_secret,
+    sanitize_sensitive_payload,
+    sanitize_sensitive_text,
+)
 
 
 @dataclass(slots=True)
@@ -41,15 +50,11 @@ class SecurityAuthority:
 
     @staticmethod
     def sanitize_audit_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
-        safe_payload = payload or {}
-        secret_kind = detect_red_zone_secret(json.dumps(safe_payload, default=str))
-        if secret_kind:
-            return {"redacted": True, "red_zone_secret": secret_kind}
-        return safe_payload
+        return sanitize_sensitive_payload(payload)
 
     @staticmethod
     def sanitize_audit_text(value: str) -> str:
-        return "[redacted]" if detect_red_zone_secret(value) else value
+        return sanitize_sensitive_text(value)
 
     def authorize_approval_request(
         self,
@@ -65,6 +70,11 @@ class SecurityAuthority:
         )
         if not request_gate.allowed:
             return request_gate
+
+        if contains_sensitive_credential(payload) or sanitize_sensitive_text(resource_summary) != resource_summary:
+            reason = "Approval payloads and resource summaries cannot contain credential material."
+            audit = self._audit(action_type, resource_summary, payload, "denied", "blocked", reason)
+            return SecurityDecision(False, self.zone_for(action_type), reason, "denied", audit.id)
 
         zone = self.zone_for(action_type)
         if zone != YELLOW:
@@ -111,7 +121,7 @@ class SecurityAuthority:
         safe_action = self.sanitize_audit_text(action_type)
         safe_resource = self.sanitize_audit_text(resource_summary)
         safe_payload = self.sanitize_audit_payload(payload)
-        safe_reason = "[redacted security event]" if sensitive_label else reason
+        safe_reason = "[redacted security event]" if sensitive_label else self.sanitize_audit_text(reason)
         entry = ToolExecution(
             tool_name=f"policy:{safe_action}",
             input_json=json.dumps({"resource": safe_resource, "payload": safe_payload}, default=str),

@@ -5,6 +5,7 @@ import {
   Plus,
   Send,
   ShieldCheck,
+  Square,
   Sparkles,
   Trash2,
   Volume2,
@@ -13,7 +14,7 @@ import {
 import { OrbitOrb } from "../components/OrbitOrb";
 import { useVoice } from "../hooks/useVoice";
 import { orbitApi } from "../services/api";
-import type { ConversationOut, HealthResponse, MessageOut, OrbState } from "../types/orbit";
+import type { ChatLanguage, ChatLanguagePreference, ConversationOut, HealthResponse, MessageOut, OrbState } from "../types/orbit";
 
 interface CommandViewProps {
   health: HealthResponse | null;
@@ -32,12 +33,14 @@ export function CommandView({ health, online }: CommandViewProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageOut[]>([]);
   const [input, setInput] = useState("");
-  const [language, setLanguage] = useState("en");
+  const [language, setLanguage] = useState<ChatLanguagePreference>("auto");
+  const [responseLanguage, setResponseLanguage] = useState<ChatLanguage>("en");
   const [preference, setPreference] = useState("auto");
   const [privateMode, setPrivateMode] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const chatRequestRef = useRef<AbortController | null>(null);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -53,6 +56,13 @@ export function CommandView({ health, online }: CommandViewProps) {
     try {
       const detail = await orbitApi.getConversation(id);
       setMessages(detail.messages);
+      if (detail.language === "en" || detail.language === "hi" || detail.language === "hinglish") {
+        setResponseLanguage(detail.language);
+      }
+      if (detail.is_private) {
+        setPrivateMode(true);
+        setPreference("local");
+      }
     } catch (err) {
       setError(String(err));
     }
@@ -66,6 +76,8 @@ export function CommandView({ health, online }: CommandViewProps) {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, sending]);
 
+  useEffect(() => () => chatRequestRef.current?.abort(), []);
+
   const voice = useVoice(language, (transcript) => {
     setInput(transcript);
   });
@@ -74,6 +86,8 @@ export function CommandView({ health, online }: CommandViewProps) {
     async (text: string) => {
       const trimmed = text.trim();
       if (!trimmed || sending) return;
+      const controller = new AbortController();
+      chatRequestRef.current = controller;
       setSending(true);
       setError("");
       setInput("");
@@ -81,25 +95,41 @@ export function CommandView({ health, online }: CommandViewProps) {
         const res = await orbitApi.sendChat({
           message: trimmed,
           conversation_id: activeId,
-          preference,
+          preference: privateMode ? "local" : preference,
           language,
           include_memory: true,
           is_private: privateMode,
-        });
+        }, controller.signal);
         setActiveId(res.conversation_id);
+        setResponseLanguage(res.language);
+        if (res.is_private) {
+          setPrivateMode(true);
+          setPreference("local");
+        }
         setMessages((prev) => [...prev, res.user_message, res.assistant_message]);
         loadConversations();
         if (voice.autoSpeak) {
-          voice.speak(res.assistant_message.content);
+          voice.speak(res.assistant_message.content, res.language);
         }
       } catch (err) {
-        setError(`Could not reach ORBIT backend: ${err instanceof Error ? err.message : String(err)}`);
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          setError(`Could not reach ORBIT backend: ${err instanceof Error ? err.message : String(err)}`);
+        }
       } finally {
-        setSending(false);
+        if (chatRequestRef.current === controller) {
+          chatRequestRef.current = null;
+          setSending(false);
+        }
       }
     },
     [activeId, language, preference, privateMode, sending, loadConversations, voice.autoSpeak, voice.speak]
   );
+
+  const cancelResponse = () => {
+    chatRequestRef.current?.abort();
+    chatRequestRef.current = null;
+    setSending(false);
+  };
 
   const orbState: OrbState = voice.listening
     ? "listening"
@@ -112,6 +142,7 @@ export function CommandView({ health, online }: CommandViewProps) {
   const handleNewChat = () => {
     setActiveId(null);
     setMessages([]);
+    setResponseLanguage(language === "auto" ? "en" : language);
     setError("");
   };
 
@@ -152,7 +183,7 @@ export function CommandView({ health, online }: CommandViewProps) {
                 <div className="min-w-0">
                   <p className="truncate font-medium">{conv.title}</p>
                   <p className="text-[10px] text-slate-500 font-mono">
-                    {conv.message_count} msg · {conv.language.toUpperCase()}
+                    {conv.message_count} msg · {conv.language.toUpperCase()}{conv.is_private ? " · PRIVATE" : ""}
                   </p>
                 </div>
                 <button
@@ -190,9 +221,10 @@ export function CommandView({ health, online }: CommandViewProps) {
           <div className="flex items-center gap-2 text-xs">
             <select
               value={language}
-              onChange={(e) => setLanguage(e.target.value)}
+              onChange={(e) => setLanguage(e.target.value as ChatLanguagePreference)}
               className="hud-card rounded-lg px-2.5 py-1.5 text-slate-200 outline-none focus:border-cyan-400/50"
             >
+              <option value="auto">Auto detect</option>
               <option value="en">English</option>
               <option value="hi">हिंदी (Hindi)</option>
               <option value="hinglish">Hinglish</option>
@@ -209,7 +241,11 @@ export function CommandView({ health, online }: CommandViewProps) {
             </select>
 
             <button
-              onClick={() => setPrivateMode((v) => !v)}
+              onClick={() => {
+                const nextPrivate = !privateMode;
+                setPrivateMode(nextPrivate);
+                if (nextPrivate) setPreference("local");
+              }}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition ${
                 privateMode
                   ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
@@ -287,7 +323,7 @@ export function CommandView({ health, online }: CommandViewProps) {
                         {!isUser && msg.latency_ms > 0 && <span>{msg.latency_ms}ms</span>}
                         {!isUser && voice.ttsSupported && (
                           <button
-                            onClick={() => voice.speak(msg.content)}
+                            onClick={() => voice.speak(msg.content, responseLanguage)}
                             className="hover:text-cyan-300 transition"
                             title="Speak message"
                           >
@@ -315,6 +351,11 @@ export function CommandView({ health, online }: CommandViewProps) {
               {error}
             </div>
           )}
+          {voice.speechError && (
+            <div role="status" className="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+              {voice.speechError}
+            </div>
+          )}
         </div>
 
         {/* Input Composer */}
@@ -329,7 +370,9 @@ export function CommandView({ health, online }: CommandViewProps) {
             type="button"
             onClick={voice.toggleListening}
             disabled={!voice.sttSupported}
-            title={voice.sttSupported ? "Toggle voice input" : "Speech recognition unavailable in this WebView"}
+            title={voice.sttSupported
+              ? "Toggle voice input. Browser speech recognition may process audio outside ORBIT."
+              : "Speech recognition unavailable in this WebView"}
             className={`p-3 rounded-xl border transition ${
               voice.listening
                 ? "bg-emerald-500/25 border-emerald-400 text-emerald-200 animate-pulse"
@@ -350,6 +393,18 @@ export function CommandView({ health, online }: CommandViewProps) {
             className="flex-1 hud-card rounded-xl px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400/55"
           />
 
+          {sending && (
+            <button
+              type="button"
+              onClick={cancelResponse}
+              className="p-3 rounded-xl border border-rose-400/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20"
+              title="Cancel the current ORBIT response"
+              aria-label="Cancel response"
+            >
+              <Square className="w-4 h-4" />
+            </button>
+          )}
+
           <button
             type="submit"
             disabled={!input.trim() || sending}
@@ -359,6 +414,9 @@ export function CommandView({ health, online }: CommandViewProps) {
             Send
           </button>
         </form>
+        <p className="px-5 pb-2 text-[10px] text-slate-500">
+          Speech recognition is browser-managed and may process audio outside ORBIT. Its language accuracy is unverified; Auto applies to text chat detection. ORBIT receives only the transcript, and AI routing follows the selected privacy mode.
+        </p>
       </div>
     </div>
   );

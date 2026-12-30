@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 from typing import Any
+import unicodedata
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,7 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 from app.core.config import Settings
 from app.core.database import create_db_engine, get_db, init_db
-from app.intelligence.base import ProviderResult
+from app.intelligence.base import AIProviderError, ProviderResult
 from app.intelligence.router import IntelligenceRouter, RoutedResponse
 from app.main import app
 
@@ -74,6 +76,32 @@ class StubRouter(IntelligenceRouter):
                 latency_ms=12,
             ),
             fallback_used=False,
+        )
+
+
+class CapturingRouter(StubRouter):
+    def __init__(self) -> None:
+        self.messages: list[dict[str, str]] = []
+        self.last_preference = ""
+        self.last_is_private = False
+
+    async def generate_with_offline_fallback(
+        self,
+        messages,
+        fallback_text: str,
+        preference: str = "auto",
+        model: str | None = None,
+        is_private: bool = False,
+    ) -> RoutedResponse:
+        self.messages = messages
+        self.last_preference = preference
+        self.last_is_private = is_private
+        return await super().generate_with_offline_fallback(
+            messages,
+            fallback_text=fallback_text,
+            preference=preference,
+            model=model,
+            is_private=is_private,
         )
 
 
@@ -150,6 +178,147 @@ def test_chat_persists_conversations(client: TestClient) -> None:
     assert client.delete(f"/api/v1/conversations/{conv_id}?approval_id={approval_id}").status_code == 200
 
 
+def test_private_provider_failure_is_explicitly_local_and_not_reported_as_model_success(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = IntelligenceRouter(Settings(cloud_provider="openai_compatible", cloud_api_key="test-key"))
+    router.local.generate = AsyncMock(side_effect=AIProviderError("local unavailable"))
+    router.cloud.generate = AsyncMock(side_effect=AssertionError("private request must not contact cloud"))
+    monkeypatch.setattr("app.api.v1.chat.get_router", lambda: router)
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"message": "Summarize this private note", "is_private": True, "preference": "cloud"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider_used"] == "offline_template"
+    assert body["fallback_used"] is True
+    assert "No local AI inference provider responded" in body["assistant_message"]["content"]
+    assert "cloud provider" not in body["assistant_message"]["content"].lower()
+    router.cloud.generate.assert_not_awaited()
+
+
+def test_chat_auto_language_detection_persists_unicode_and_uses_localized_prompt(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = CapturingRouter()
+    monkeypatch.setattr("app.api.v1.chat.get_router", lambda: router)
+    decomposed_message = "Cafe\u0301 project — नमस्ते, मुझे आज मदद चाहिए"
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"message": decomposed_message, "language": "auto", "is_private": True},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["language"] == "hi"
+    assert body["user_message"]["content"] == unicodedata.normalize("NFC", decomposed_message)
+    assert body["assistant_message"]["content"].startswith("कोई स्थानीय AI inference provider उत्तर नहीं दे रहा")
+    assert "Hindi using Devanagari" in router.messages[0]["content"]
+    assert router.last_preference == "local"
+    assert router.last_is_private is True
+
+    detail = client.get(f"/api/v1/conversations/{body['conversation_id']}").json()
+    assert detail["language"] == "hi"
+    assert detail["messages"][0]["content"] == body["user_message"]["content"]
+
+    follow_up = client.post(
+        "/api/v1/chat",
+        json={"message": "तुमि केमन आछो", "conversation_id": body["conversation_id"], "language": "auto"},
+    )
+    assert follow_up.status_code == 200
+    assert follow_up.json()["language"] == "hi"  # unsupported script keeps conversation language
+
+
+def test_memory_search_normalizes_unicode_and_preserves_hindi_text(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/memory",
+        json={
+            "memory_type": "note",
+            "content": "Cafe\u0301 — मेरी पसंदीदा जगह",
+            "tags": "व्यक्तिगत",
+            "importance": 4,
+            "is_private": True,
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["content"] == "Café — मेरी पसंदीदा जगह"
+    assert unicodedata.is_normalized("NFC", created.json()["content"])
+    found = client.get("/api/v1/memory", params={"q": "Cafe\u0301"})
+    assert found.status_code == 200
+    assert found.json()[0]["content"] == created.json()["content"]
+
+
+def test_private_chat_memory_is_explicit_scoped_and_never_retrieved_in_standard_context(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = CapturingRouter()
+    monkeypatch.setattr("app.api.v1.chat.get_router", lambda: router)
+    saved = client.post(
+        "/api/v1/chat",
+        json={
+            "message": "Please remember that I prefer concise answers.",
+            "language": "en",
+            "is_private": False,
+            "preference": "auto",
+        },
+    )
+    assert saved.status_code == 200
+    saved_body = saved.json()
+    assert saved_body["is_private"] is False
+    assert saved_body["memories_used"] == 0  # newly saved private memory is not echoed into standard context
+    memory_rows = client.get("/api/v1/memory").json()
+    assert len(memory_rows) == 1
+    assert memory_rows[0]["content"] == "I prefer concise answers"
+    assert memory_rows[0]["is_private"] is True
+    assert memory_rows[0]["source_conversation_id"] == saved_body["conversation_id"]
+    assert memory_rows[0]["source_message_id"] == saved_body["user_message"]["id"]
+
+    standard_followup = client.post(
+        "/api/v1/chat",
+        json={
+            "message": "What answer style should I use?",
+            "conversation_id": saved_body["conversation_id"],
+            "is_private": False,
+            "preference": "auto",
+        },
+    )
+    assert standard_followup.status_code == 200
+    assert standard_followup.json()["memories_used"] == 0
+    assert "I prefer concise answers" not in router.messages[0]["content"]
+
+    private_turn = client.post(
+        "/api/v1/chat",
+        json={
+            "message": "What response style do I prefer?",
+            "conversation_id": saved_body["conversation_id"],
+            "is_private": True,
+            "preference": "cloud",
+        },
+    )
+    assert private_turn.status_code == 200
+    assert private_turn.json()["is_private"] is True
+    assert private_turn.json()["memories_used"] == 1
+    assert router.last_preference == "local"
+    assert router.last_is_private is True
+
+    private_explicit = client.post(
+        "/api/v1/chat",
+        json={
+            "message": "Please remember that my name is Riya.",
+            "is_private": True,
+        },
+    )
+    assert private_explicit.status_code == 200
+    assert private_explicit.json()["is_private"] is True
+    assert len(client.get("/api/v1/memory").json()) == 1
+
+
 def test_memory_crud(client: TestClient) -> None:
     created = client.post(
         "/api/v1/memory",
@@ -206,6 +375,10 @@ def test_agent_plan_approval_and_execute(client: TestClient) -> None:
 
     paused = client.post(f"/api/v1/agent/tasks/{tid}/execute")
     assert paused.json()["status"] == "awaiting_approval"
+
+    forged_execute = client.post(f"/api/v1/agent/tasks/{tid}/execute?approved=true")
+    assert forged_execute.status_code == 200
+    assert forged_execute.json()["status"] == "awaiting_approval"
 
     bypass = client.post(f"/api/v1/agent/tasks/{tid}/approve")
     assert bypass.status_code == 409

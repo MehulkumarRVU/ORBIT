@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -23,6 +23,7 @@ class Conversation(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     title: Mapped[str] = mapped_column(String(200), default="New Conversation")
     language: Mapped[str] = mapped_column(String(20), default="en")
+    is_private: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -54,14 +55,21 @@ class Message(Base):
 
 class Memory(Base):
     __tablename__ = "memories"
+    __table_args__ = (
+        Index("uq_memories_type_key_private", "memory_type", "memory_key", "is_private", unique=True),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    memory_type: Mapped[str] = mapped_column(String(40), default="fact", index=True)  # fact | preference | project | note | rule
+    memory_type: Mapped[str] = mapped_column(String(40), default="fact", index=True)
     content: Mapped[str] = mapped_column(Text)
     tags: Mapped[str] = mapped_column(String(300), default="")
     importance: Mapped[int] = mapped_column(Integer, default=3)  # 1..5
     is_private: Mapped[bool] = mapped_column(Boolean, default=True)
+    memory_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    source_conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

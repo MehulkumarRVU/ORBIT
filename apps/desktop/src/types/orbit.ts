@@ -6,9 +6,13 @@ export type NavSection =
   | "freelance"
   | "social"
   | "video"
+  | "audit"
   | "settings";
 
 export type OrbState = "idle" | "listening" | "thinking" | "speaking";
+export type ChatLanguage = "en" | "hi" | "hinglish";
+export type ChatLanguagePreference = ChatLanguage | "auto";
+export type MemoryCategory = "fact" | "preference" | "project" | "contact" | "goal" | "rule" | "note";
 
 export interface HealthResponse {
   status: string;
@@ -92,6 +96,7 @@ export interface ConversationOut {
   id: string;
   title: string;
   language: string;
+  is_private: boolean;
   created_at: string;
   updated_at: string;
   message_count: number;
@@ -101,6 +106,7 @@ export interface ConversationDetailOut {
   id: string;
   title: string;
   language: string;
+  is_private: boolean;
   created_at: string;
   updated_at: string;
   messages: MessageOut[];
@@ -108,6 +114,8 @@ export interface ConversationDetailOut {
 
 export interface ChatResponse {
   conversation_id: string;
+  language: ChatLanguage;
+  is_private: boolean;
   user_message: MessageOut;
   assistant_message: MessageOut;
   provider_used: string;
@@ -128,12 +136,16 @@ export interface ProviderInfo {
 
 export interface MemoryItem {
   id: string;
-  memory_type: string;
+  memory_type: MemoryCategory;
   content: string;
   tags: string;
   importance: number;
   is_private: boolean;
+  memory_key: string | null;
+  source_conversation_id: string | null;
+  source_message_id: string | null;
   created_at: string;
+  updated_at: string;
   expires_at: string | null;
 }
 

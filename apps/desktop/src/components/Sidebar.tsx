@@ -2,6 +2,7 @@ import {
   Brain,
   Briefcase,
   Cpu,
+  ClipboardList,
   Mail,
   MessageSquare,
   Share2,
@@ -25,6 +26,7 @@ const ITEMS: Array<{ id: NavSection; label: string; icon: typeof MessageSquare }
   { id: "freelance", label: "Freelance", icon: Briefcase },
   { id: "social", label: "Social", icon: Share2 },
   { id: "video", label: "Video Studio", icon: Video },
+  { id: "audit", label: "Audit Log", icon: ClipboardList },
   { id: "settings", label: "Android & Core", icon: Smartphone },
 ];
 

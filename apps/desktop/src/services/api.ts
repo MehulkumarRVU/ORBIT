@@ -3,6 +3,7 @@ import type {
   ApprovalRequest,
   ApprovalRequestInput,
   ChatResponse,
+  ChatLanguagePreference,
   ConversationDetailOut,
   ConversationOut,
   EmergencyStopResult,
@@ -11,6 +12,7 @@ import type {
   HealthResponse,
   IncomeEntry,
   MemoryItem,
+  MemoryCategory,
   PairedDevice,
   ProviderInfo,
   SecurityStatus,
@@ -65,6 +67,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(`${API_BASE}${path}`, { ...init, headers });
   } catch {
+    if (init?.signal?.aborted) throw new DOMException("The request was cancelled.", "AbortError");
     const error = new ApiError(
       `Cannot connect to the ORBIT backend at ${API_BASE}. Check that the backend is running and the URL is correct.`
     );
@@ -72,7 +75,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw error;
   }
 
-  const text = await res.text();
+  let text: string;
+  try {
+    text = await res.text();
+  } catch {
+    if (init?.signal?.aborted) throw new DOMException("The request was cancelled.", "AbortError");
+    const error = new ApiError("The ORBIT backend connection ended before its response could be read.", res.status);
+    publishApiError(error);
+    throw error;
+  }
   let body: unknown = null;
   if (text) {
     try {
@@ -141,10 +152,11 @@ export const orbitApi = {
     conversation_id?: string | null;
     preference?: string;
     model?: string | null;
-    language?: string;
+    language?: ChatLanguagePreference;
     include_memory?: boolean;
     is_private?: boolean;
-  }) => request<ChatResponse>("/chat", { method: "POST", body: JSON.stringify(payload) }),
+  }, signal?: AbortSignal) =>
+    request<ChatResponse>("/chat", { method: "POST", body: JSON.stringify(payload), signal }),
   listConversations: () => request<ConversationOut[]>("/conversations"),
   getConversation: (id: string) => request<ConversationDetailOut>(`/conversations/${id}`),
   deleteConversation: (id: string) => request(`/conversations/${id}`, { method: "DELETE" }),
@@ -158,12 +170,14 @@ export const orbitApi = {
     return request<MemoryItem[]>(`/memory${qs ? `?${qs}` : ""}`);
   },
   createMemory: (payload: {
-    memory_type: string;
+    memory_type: MemoryCategory;
     content: string;
     tags: string;
     importance: number;
     is_private: boolean;
   }) => request<MemoryItem>("/memory", { method: "POST", body: JSON.stringify(payload) }),
+  updateMemory: (id: string, payload: Partial<Pick<MemoryItem, "memory_type" | "content" | "tags" | "importance" | "is_private">>) =>
+    request<MemoryItem>(`/memory/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
   deleteMemory: (id: string) => request(`/memory/${id}`, { method: "DELETE" }),
 
   // Tools & Agents

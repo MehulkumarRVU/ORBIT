@@ -10,7 +10,7 @@ from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session
 
 from app.models.entities import ApprovalRequest, DailyPolicyLimit
-from app.security.zones import classify_action
+from app.security.zones import classify_action, sanitize_sensitive_text
 
 
 def _utcnow() -> datetime:
@@ -106,7 +106,7 @@ def decide_approval(
         )
         .values(
             status="approved" if approve else "denied",
-            decision_note=decision_note.strip()[:500],
+            decision_note=sanitize_sensitive_text(decision_note.strip()[:500]),
             decided_at=now,
         )
         .execution_options(synchronize_session=False)

@@ -60,6 +60,64 @@ describe("ORBIT Desktop API Client", () => {
     });
   });
 
+  it("surfaces a disconnected backend and recovers on a later successful request", async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("window", { dispatchEvent });
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(jsonResponse({ status: "healthy" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(orbitApi.health()).rejects.toMatchObject({ name: "ApiError", status: null });
+    await expect(orbitApi.health()).resolves.toEqual({ status: "healthy" });
+
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports response body transport errors but keeps body-read cancellation quiet", async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("window", { dispatchEvent });
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce({ ok: true, status: 200, text: () => Promise.reject(new TypeError("stream closed")) })
+        .mockImplementationOnce((_url: string, init?: RequestInit) =>
+          Promise.resolve({
+            ok: true,
+            status: 200,
+            text: () =>
+              new Promise<string>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+              }),
+          } as Response)
+        )
+    );
+
+    await expect(orbitApi.health()).rejects.toMatchObject({ name: "ApiError", status: 200 });
+    const controller = new AbortController();
+    const pending = orbitApi.sendChat({ message: "cancel" }, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels an in-flight chat request without reporting a backend outage", async () => {
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    const request = orbitApi.sendChat({ message: "hello", is_private: true }, controller.signal);
+    controller.abort();
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   it("sends the exact approval ID for tool and agent executions", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ id: "result" }));
     vi.stubGlobal("fetch", fetchMock);

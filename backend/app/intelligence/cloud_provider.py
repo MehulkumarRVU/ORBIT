@@ -64,7 +64,8 @@ class CloudProvider:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            raise AIProviderError(f"Gemini request failed: {exc}") from exc
+            # Gemini receives its key in the query string; exception messages can include the full URL.
+            raise AIProviderError(f"Gemini request failed ({type(exc).__name__}).") from exc
 
         latency_ms = int((time.perf_counter() - start) * 1000)
         candidates = data.get("candidates") or []
@@ -89,7 +90,8 @@ class CloudProvider:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            raise AIProviderError(f"Cloud OpenAI-compatible request failed: {exc}") from exc
+            # Avoid logging request URLs or response bodies that may contain configured credentials.
+            raise AIProviderError(f"Cloud OpenAI-compatible request failed ({type(exc).__name__}).") from exc
 
         latency_ms = int((time.perf_counter() - start) * 1000)
         choices = data.get("choices") or []

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -41,7 +41,7 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     preference: str = Field(default="auto")  # auto | local | cloud
     model: str | None = None
-    language: str = Field(default="en")  # en | hi | hinglish
+    language: Literal["auto", "en", "hi", "hinglish"] = Field(default="en")
     include_memory: bool = True
     is_private: bool = False
 
@@ -61,6 +61,7 @@ class ConversationOut(ORMBase):
     id: str
     title: str
     language: str
+    is_private: bool
     created_at: datetime
     updated_at: datetime
     message_count: int = 0
@@ -70,6 +71,7 @@ class ConversationDetailOut(ORMBase):
     id: str
     title: str
     language: str
+    is_private: bool
     created_at: datetime
     updated_at: datetime
     messages: list[MessageOut]
@@ -77,6 +79,8 @@ class ConversationDetailOut(ORMBase):
 
 class ChatResponse(BaseModel):
     conversation_id: str
+    language: Literal["en", "hi", "hinglish"]
+    is_private: bool
     user_message: MessageOut
     assistant_message: MessageOut
     provider_used: str
@@ -97,8 +101,11 @@ class ProviderInfo(BaseModel):
 
 
 # --- Memory ---
+MemoryCategory = Literal["fact", "preference", "project", "contact", "goal", "rule", "note"]
+
+
 class MemoryCreate(BaseModel):
-    memory_type: str = Field(default="fact")
+    memory_type: MemoryCategory = "fact"
     content: str = Field(min_length=1, max_length=4000)
     tags: str = ""
     importance: int = Field(default=3, ge=1, le=5)
@@ -106,7 +113,7 @@ class MemoryCreate(BaseModel):
 
 
 class MemoryUpdate(BaseModel):
-    memory_type: str | None = None
+    memory_type: MemoryCategory | None = None
     content: str | None = Field(default=None, min_length=1, max_length=4000)
     tags: str | None = None
     importance: int | None = Field(default=None, ge=1, le=5)
@@ -120,7 +127,11 @@ class MemoryOut(ORMBase):
     tags: str
     importance: int
     is_private: bool
+    memory_key: str | None
+    source_conversation_id: str | None
+    source_message_id: str | None
     created_at: datetime
+    updated_at: datetime
     expires_at: datetime | None
 
 

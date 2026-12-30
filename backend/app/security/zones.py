@@ -79,6 +79,81 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("card_cvv", re.compile(r"\bcvv\s*(is|:|=)?\s*\d{3,4}\b", re.IGNORECASE)),
 )
 
+_AUDIT_CREDENTIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*", re.IGNORECASE),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{24,}|xox[baprs]-[A-Za-z0-9-]{12,})\b"),
+    re.compile(
+        r"\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+        r"password|passwd|credential)\s*[:=]\s*['\"]?[^\s,;}'\"]{8,}",
+        re.IGNORECASE,
+    ),
+)
+_AUDIT_SENSITIVE_KEY_PARTS = (
+    "apikey",
+    "accesstoken",
+    "refreshtoken",
+    "token",
+    "clientsecret",
+    "password",
+    "passwd",
+    "credential",
+    "authorization",
+    "privatekey",
+    "secret",
+)
+
+
+def sanitize_sensitive_text(text: str) -> str:
+    """Redact known credential forms from audit and control-state text."""
+    if detect_red_zone_secret(text):
+        return "[redacted]"
+    safe_text = text
+    for pattern in _AUDIT_CREDENTIAL_PATTERNS:
+        safe_text = pattern.sub("[redacted]", safe_text)
+    return safe_text
+
+
+def sanitize_sensitive_payload(payload: dict[str, object] | None) -> dict[str, object]:
+    """Redact financial secrets and credential-shaped fields recursively for audit storage."""
+    safe_payload = payload or {}
+    financial_secret = detect_red_zone_secret(str(safe_payload))
+    if financial_secret:
+        return {"redacted": True, "red_zone_secret": financial_secret}
+
+    def sanitize(value: object) -> object:
+        if isinstance(value, dict):
+            cleaned: dict[str, object] = {}
+            for key, nested in value.items():
+                normalized_key = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                if any(part in normalized_key for part in _AUDIT_SENSITIVE_KEY_PARTS):
+                    cleaned[str(key)] = "[redacted]"
+                else:
+                    cleaned[str(key)] = sanitize(nested)
+            return cleaned
+        if isinstance(value, list):
+            return [sanitize(item) for item in value]
+        if isinstance(value, str):
+            return sanitize_sensitive_text(value)
+        return value
+
+    result = sanitize(safe_payload)
+    return result if isinstance(result, dict) else {}
+
+
+def contains_sensitive_credential(payload: dict[str, object] | None) -> bool:
+    """Return whether a payload contains credential-shaped fields or recognized text."""
+    def inspect(value: object, key: str = "") -> bool:
+        normalized_key = re.sub(r"[^a-z0-9]", "", key.lower())
+        if any(part in normalized_key for part in _AUDIT_SENSITIVE_KEY_PARTS):
+            return True
+        if isinstance(value, dict):
+            return any(inspect(nested, str(nested_key)) for nested_key, nested in value.items())
+        if isinstance(value, list):
+            return any(inspect(item) for item in value)
+        return isinstance(value, str) and sanitize_sensitive_text(value) != value
+
+    return inspect(payload or {})
+
 
 def classify_action(action_type: str) -> str:
     key = action_type.strip().lower()

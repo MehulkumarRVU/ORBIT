@@ -4,6 +4,7 @@ import { Sidebar } from "./components/Sidebar";
 import { SecurityControls } from "./components/SecurityControls";
 import { EmailView, FreelanceView, SocialView } from "./pages/BusinessHubsView";
 import { CommandView } from "./pages/CommandView";
+import { AuditView } from "./pages/AuditView";
 import { AgentsView, MemoryView } from "./pages/MemoryAndAgentsView";
 import { SettingsView, VideoStudioView } from "./pages/VideoAndSettingsView";
 import { API_BASE, API_ERROR_EVENT, ApiError, orbitApi } from "./services/api";
@@ -90,6 +91,7 @@ export default function App() {
               {section === "freelance" && <FreelanceView />}
               {section === "social" && <SocialView />}
               {section === "video" && <VideoStudioView ffmpegAvailable={Boolean(health?.ffmpeg_available)} />}
+              {section === "audit" && <AuditView />}
               {section === "settings" && <SettingsView health={health} />}
             </>
           )}
