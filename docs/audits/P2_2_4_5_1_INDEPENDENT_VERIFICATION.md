@@ -139,3 +139,7 @@ The reviewed paths preserve owner-scoped job/task/execution conditions, registry
 ## Final recommendation
 
 **CONDITIONAL APPROVAL.** The checked-in implementation and current automated suites support the core claims for paired lease renewal, stable execution identity, append-only checkpoints, fencing, and fail-closed uncertain-dispatch recovery. Before marking P2.2.4.5.1 fully closed, add and run the focused tests listed in M-01 and M-02. No P2.2.4.6 or child-agent delegation work was started.
+
+## P2.2.4.5.2 follow-up
+
+The two Medium test conditions above were subsequently closed with isolated tests in `backend/tests/test_jobs.py`. The focused group passed 10 tests; the complete backend suite passed 152 tests; desktop, TypeScript, and production build checks also passed. See `docs/audits/P2_2_4_5_2_VERIFICATION_REPORT.md` for the follow-up methodology and results. This follow-up changes the current gate recommendation to **APPROVE** for the documented single-process SQLite scope; it does not establish production readiness or physical Windows acceptance.

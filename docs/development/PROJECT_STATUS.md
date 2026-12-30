@@ -2,7 +2,7 @@
 
 **Current Sprint:** Sprint 2 — Integration, Safety & Real-World Validation
 
-**Current status (2026-12-31):** P2.2.4.5 Durable Execution Foundation is pushed to `origin/main` at `2644a2a53b59424d0aa950d017181537a5373d47`. P2.2.4.5.1 independent verification is documented below with a **CONDITIONAL APPROVAL** recommendation due to remaining crash-boundary regression coverage gaps; no source changes were made during that review. Separately, native Windows/Tauri build validation remains blocked pending an approved Code Integrity route, and local wake-word/ASR plus packaged WebView2 capture acceptance remain outstanding. Historical repository-provenance notes below predate the canonical GitHub remote being established and are superseded for current Git state by the verification record at the end of this document.
+**Current status (2026-12-31):** P2.2.4.5 Durable Execution Foundation and its P2.2.4.5.1/5.2 verification records are pushed to `origin/main`. P2.2.4.5.2 closed the two independent-review test gaps; the final automated reliability recommendation is **APPROVE** for the documented single-process SQLite scope. This does not certify production readiness. Separately, native Windows/Tauri build validation remains blocked pending an approved Code Integrity route, and local wake-word/ASR plus packaged WebView2 capture acceptance remain outstanding. Historical repository-provenance notes below predate the canonical GitHub remote being established and are superseded for current Git state by the latest verification record at the end of this document.
 
 ## Completed Milestones
 
@@ -519,7 +519,7 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 
 ## P2.2.4.5.1 — Independent verification and final reliability gate
 
-**Status:** Review completed against fetched `origin/main` revision `2644a2a53b59424d0aa950d017181537a5373d47`. Recommendation: **CONDITIONAL APPROVAL**. No Critical or High implementation defect was confirmed. The report identifies Medium test-coverage gaps around injected crash boundaries and malformed/tampered checkpoint data; close those with focused disposable-database tests before treating the reliability gate as fully closed.
+**Status:** Review completed against fetched `origin/main` revision `2644a2a53b59424d0aa950d017181537a5373d47`. Its original **CONDITIONAL APPROVAL** test conditions were closed in P2.2.4.5.2 below. No Critical or High implementation defect was confirmed.
 
 - Backend suite: `python -m pytest -p no:cacheprovider --basetemp=.pytest-p2-2-4-5-1 -q` — **142 passed**. A first run with pytest’s default temp directory failed during setup because Windows denied access (24 passed, 118 setup errors); the writable in-repository temp rerun completed successfully.
 - Desktop suite: `npm.cmd test` — **18 passed across 3 files** after the sandboxed esbuild attempt was denied parent-directory access.
@@ -527,3 +527,16 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 - Migration/concurrency evidence: the full backend run includes disposable legacy-schema migration tests (including repeated `init_db` calls and preservation checks), 250-row bounded recovery, concurrent recovery/claiming, lease rollback, duplicate resume, and the real worker/orchestrator checkpoint-resume test.
 - Known verification limits: no physical Windows/Tauri/WebView2 run, no production database, no live external side effects, and no guarantee for multiple worker processes. The implementation intentionally fails closed when a dispatch may have happened but its completion checkpoint is absent.
 - Detailed evidence, findings, and conditions are in `docs/audits/P2_2_4_5_1_INDEPENDENT_VERIFICATION.md`.
+
+## P2.2.4.5.2 — Durable execution test-gap closure
+
+**Status:** Completed. The P2.2.4.5.1 Medium test conditions M-01 and M-02 are closed by isolated backend regressions. Final recommendation: **APPROVE** for the existing single-process SQLite deployment scope, based on automated verification. No application runtime source, schema, migration, dependency, or production data was changed.
+
+- Added tests for atomic rollback when execution identity/ready-checkpoint creation fails; safe recovery from an initial ready checkpoint; interruption at the dispatch boundary; a mocked external dispatch with no persisted `step_completed`; and terminal-checkpoint transaction failure followed by safe recovery without duplicate dispatch.
+- Added direct task-step mutation, checkpoint digest/phase corruption, out-of-range cursor, stale-version append, duplicate-version constraint, and SQLite foreign-key integrity tests. These assert fail-closed outcomes and no replay/dispatch for invalid resume state.
+- Focused new regression group: **10 passed, 55 deselected** (`python -m pytest -p no:cacheprovider --basetemp=.pytest-p2-2-4-5-2-focused5 -q tests/test_jobs.py -k "execution_identity_and_ready or real_dispatch_then or dispatch_boundary_crash or terminal_checkpoint_commit_failure or corrupt_checkpoint or invalid_checkpoint_cursor or checkpoint_versions_reject or ready_checkpoint_recovers"`).
+- Complete backend suite: **152 passed in 63.83s** (`python -m pytest -p no:cacheprovider --basetemp=.pytest-p2-2-4-5-2-final2 -q`).
+- Desktop suite: **18 passed across 3 files** (`npm.cmd test`). TypeScript and production build passed (`npm.cmd run build`, 1,590 Vite modules transformed).
+- `git diff --check` passed. Pytest used a disposable temp directory under `backend/` because the host default temp directory is denied; temporary test files were removed afterward.
+- The full crash after a real external effect is represented with a mocked dispatch; no live external action was performed. A crash after dispatch with no committed completion remains classified as uncertain and is not replayed. Physical Windows/Tauri/WebView2 behavior and multi-process SQLite worker guarantees remain outside this automated gate.
+- Detailed methodology and case-by-case evidence: `docs/audits/P2_2_4_5_2_VERIFICATION_REPORT.md`.

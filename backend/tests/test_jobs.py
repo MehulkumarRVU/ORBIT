@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import threading
 import json
 import time
@@ -560,6 +561,385 @@ def test_agent_dispatching_checkpoint_is_not_automatically_replayed(job_db) -> N
         assert job.error_classification == "lease_expired_uncertain_checkpoint"
         assert current_task is not None and current_task.status == "failed"
         assert execution is not None and execution.status == "failed"
+
+
+def test_execution_identity_and_ready_checkpoint_rollback_together_on_commit_failure(job_db) -> None:
+    task = _agent_task(job_db)
+    _, _, reservation, fence = _running_agent_claim(job_db, task, lease_seconds=20)
+    engine = job_db.kw["bind"]
+    failed = {"once": False}
+
+    class FailExecutionCommitSession(Session):
+        def commit(self) -> None:
+            if not failed["once"]:
+                failed["once"] = True
+                raise OperationalError("ready checkpoint commit probe", {}, RuntimeError("injected failure"))
+            super().commit()
+
+    failing_factory = sessionmaker(
+        bind=engine, class_=FailExecutionCommitSession, autoflush=False, autocommit=False, expire_on_commit=False,
+    )
+    definition = get_agent_registry().resolve("orbit.generalist", 1)
+    with pytest.raises(ExecutionFenceLost):
+        start_or_resume_background_execution(
+            failing_factory, task_id=task.id, owner_id="owner", reservation=reservation, fence=fence,
+            agent_id=definition.agent_id, registry_version=definition.version,
+            definition_fingerprint=definition_fingerprint(definition), privacy_ceiling="local_only",
+        )
+    with job_db() as db:
+        current = db.get(AgentTask, task.id)
+        assert current is not None and current.last_execution_id is None
+        assert db.scalar(select(func.count()).select_from(AgentExecution)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentExecutionCheckpoint)) == 0
+
+
+def test_real_dispatch_then_missing_completion_checkpoint_is_never_replayed(job_db, monkeypatch) -> None:
+    task = _agent_task(job_db)
+    steps = [{"id": 1, "title": "Read time", "tool": "get_time", "arguments": {}, "status": "pending"}]
+    with job_db() as db:
+        current = db.get(AgentTask, task.id)
+        assert current is not None
+        current.steps_json = json.dumps(steps)
+        job = JobService(db).create_agent_execution(
+            owner_id="owner", task_id=task.id, approval_ids=[], idempotency_key="crash-after-dispatch-0001",
+        )
+        job_id = job.id
+
+    dispatches: list[str] = []
+    monkeypatch.setattr(ToolRegistry, "_dispatch", lambda _registry, name, _args: (dispatches.append(name) or {"time": "mock"}))
+    from app.agents import orchestrator as orchestrator_module
+
+    append_checkpoint = orchestrator_module.append_background_checkpoint
+
+    class InjectedWorkerCrash(BaseException):
+        pass
+
+    def crash_before_step_commit(*args, **kwargs):
+        if kwargs.get("phase") == "step_completed":
+            raise InjectedWorkerCrash()
+        return append_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator_module, "append_background_checkpoint", crash_before_step_commit)
+    worker = JobWorker(job_db, lease_seconds=20, jitter=lambda _maximum: 0)
+    with pytest.raises(InjectedWorkerCrash):
+        asyncio.run(worker.process_once())
+    assert dispatches == ["get_time"]
+
+    now = utcnow()
+    with job_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        current = db.get(AgentTask, task.id)
+        assert job is not None and current is not None
+        job.lease_expires_at = now - timedelta(seconds=1)
+        assert current.status == "failed" and current.execution_token is None
+        checkpoint = db.scalar(
+            select(AgentExecutionCheckpoint)
+            .where(AgentExecutionCheckpoint.task_id == task.id)
+            .order_by(AgentExecutionCheckpoint.version.desc())
+        )
+        assert checkpoint is not None and checkpoint.phase == "dispatching"
+        db.commit()
+    assert worker.recover_expired_leases(now=now) == 1
+    assert dispatches == ["get_time"]
+    with job_db() as db:
+        assert db.get(BackgroundJob, job_id).state == "failed"
+        assert db.get(AgentTask, task.id).status == "failed"
+
+
+def test_dispatch_boundary_crash_before_external_acceptance_is_not_replayed(job_db, monkeypatch) -> None:
+    task = _agent_task(job_db)
+    with job_db() as db:
+        current = db.get(AgentTask, task.id)
+        assert current is not None
+        current.steps_json = json.dumps([
+            {"id": 1, "title": "Read time", "tool": "get_time", "arguments": {}, "status": "pending"},
+        ])
+        job = JobService(db).create_agent_execution(
+            owner_id="owner", task_id=task.id, approval_ids=[], idempotency_key="crash-at-dispatch-boundary-01",
+        )
+        job_id = job.id
+    dispatch_entries: list[str] = []
+
+    class InjectedPreDispatchCrash(BaseException):
+        pass
+
+    def crash_at_dispatch(_registry, name, _arguments):
+        dispatch_entries.append(name)
+        raise InjectedPreDispatchCrash()
+
+    monkeypatch.setattr(ToolRegistry, "_dispatch", crash_at_dispatch)
+    worker = JobWorker(job_db, lease_seconds=20, jitter=lambda _maximum: 0)
+    with pytest.raises(InjectedPreDispatchCrash):
+        asyncio.run(worker.process_once())
+    assert dispatch_entries == ["get_time"]
+    now = utcnow()
+    with job_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        current = db.get(AgentTask, task.id)
+        assert job is not None and current is not None
+        job.lease_expires_at = now - timedelta(seconds=1)
+        checkpoint = db.scalar(
+            select(AgentExecutionCheckpoint)
+            .where(AgentExecutionCheckpoint.task_id == task.id)
+            .order_by(AgentExecutionCheckpoint.version.desc())
+        )
+        assert checkpoint is not None and checkpoint.phase == "dispatching"
+        db.commit()
+    assert worker.recover_expired_leases(now=now) == 1
+    assert dispatch_entries == ["get_time"]
+    with job_db() as db:
+        assert db.get(BackgroundJob, job_id).state == "failed"
+
+
+def test_terminal_checkpoint_commit_failure_recovers_without_false_success(job_db, monkeypatch) -> None:
+    task = _agent_task(job_db)
+    with job_db() as db:
+        current = db.get(AgentTask, task.id)
+        assert current is not None
+        current.steps_json = json.dumps([
+            {"id": 1, "title": "Read time", "tool": "get_time", "arguments": {}, "status": "pending"},
+        ])
+        job = JobService(db).create_agent_execution(
+            owner_id="owner", task_id=task.id, approval_ids=[], idempotency_key="terminal-checkpoint-failure-01",
+        )
+        job_id = job.id
+    dispatches: list[str] = []
+    monkeypatch.setattr(ToolRegistry, "_dispatch", lambda _registry, name, _args: (dispatches.append(name) or {"time": "mock"}))
+    from app.agents import orchestrator as orchestrator_module
+
+    append_checkpoint = orchestrator_module.append_background_checkpoint
+    engine = job_db.kw["bind"]
+    fail_insert = {"active": False, "fired": False}
+
+    def fail_terminal_insert(_connection, _cursor, statement, parameters, _context, _executemany) -> None:
+        if (
+            fail_insert["active"]
+            and not fail_insert["fired"]
+            and statement.lstrip().lower().startswith("insert into agent_execution_checkpoints")
+        ):
+            fail_insert["fired"] = True
+            raise OperationalError(statement, parameters, RuntimeError("injected terminal checkpoint failure"))
+
+    def fail_terminal_commit(*args, **kwargs):
+        if kwargs.get("phase") == "terminal":
+            fail_insert["active"] = True
+            try:
+                return append_checkpoint(*args, **kwargs)
+            finally:
+                fail_insert["active"] = False
+        return append_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator_module, "append_background_checkpoint", fail_terminal_commit)
+    event.listen(engine, "before_cursor_execute", fail_terminal_insert)
+    worker = JobWorker(job_db, lease_seconds=20, jitter=lambda _maximum: 0)
+    try:
+        assert asyncio.run(worker.process_once()) is True
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_terminal_insert)
+    assert dispatches == ["get_time"]
+    with job_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        current = db.get(AgentTask, task.id)
+        assert current is not None and current.last_execution_id is not None
+        execution = db.get(AgentExecution, current.last_execution_id)
+        assert execution is not None
+        latest = db.scalar(
+            select(AgentExecutionCheckpoint)
+            .where(AgentExecutionCheckpoint.execution_id == execution.id)
+            .order_by(AgentExecutionCheckpoint.version.desc())
+        )
+        assert fail_insert["fired"] is True
+        assert job is not None and job.state == "running"
+        assert current.status == "planned" and current.execution_token is None
+        assert execution.status == "running"
+        assert latest is not None and latest.phase == "step_completed"
+
+        now = utcnow()
+        job.lease_expires_at = now - timedelta(seconds=1)
+        db.commit()
+    assert worker.recover_expired_leases(now=now) == 1
+    with job_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        assert job is not None and job.state == "retry_wait"
+        job.next_retry_at = now - timedelta(seconds=1)
+        db.commit()
+    monkeypatch.setattr(orchestrator_module, "append_background_checkpoint", append_checkpoint)
+    assert asyncio.run(worker.process_once()) is True
+    assert dispatches == ["get_time"]
+    with job_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        current = db.get(AgentTask, task.id)
+        assert current is not None and current.last_execution_id is not None
+        execution = db.get(AgentExecution, current.last_execution_id)
+        assert job is not None and job.state == "succeeded"
+        assert current.status == "completed"
+        assert execution is not None and execution.status == "succeeded"
+
+
+@pytest.mark.parametrize("corruption", ["digest", "phase", "task_steps"])
+def test_recovery_fails_closed_on_corrupt_checkpoint_metadata(job_db, corruption: str) -> None:
+    task = _agent_task(job_db)
+    job_id, _, reservation, fence = _running_agent_claim(job_db, task, lease_seconds=20)
+    definition = get_agent_registry().resolve("orbit.generalist", 1)
+    cursor = start_or_resume_background_execution(
+        job_db, task_id=task.id, owner_id="owner", reservation=reservation, fence=fence,
+        agent_id=definition.agent_id, registry_version=definition.version,
+        definition_fingerprint=definition_fingerprint(definition), privacy_ceiling="local_only",
+    )
+    now = utcnow()
+    with job_db() as db:
+        task_row = db.get(AgentTask, task.id)
+        execution = db.get(AgentExecution, cursor.execution_id)
+        job = db.get(BackgroundJob, job_id)
+        assert task_row is not None and execution is not None and job is not None
+        db.add(AgentExecutionCheckpoint(
+            owner_id="owner", job_id=job_id, task_id=task.id, execution_id=execution.id,
+            version=cursor.version + 1, ownership_generation=fence.generation,
+            reservation_generation=reservation.generation,
+            phase="corrupt" if corruption == "phase" else "ready",
+            next_step_index=0, task_steps_sha256=("f" * 64 if corruption == "digest" else hashlib.sha256(
+                (task_row.steps_json or "[]").encode("utf-8")
+            ).hexdigest()),
+            created_at=now,
+        ))
+        execution.checkpoint_version = cursor.version + 1
+        if corruption == "task_steps":
+            task_row.steps_json = json.dumps([{"id": 999, "tool": None, "status": "changed"}])
+        job.lease_expires_at = now - timedelta(seconds=1)
+        task_row.execution_lease_expires_at = now - timedelta(seconds=1)
+        db.commit()
+    worker = JobWorker(job_db, jitter=lambda _maximum: 0)
+    assert worker.recover_expired_leases(now=now) == 1
+    with job_db() as db:
+        assert db.get(BackgroundJob, job_id).state == "failed"
+        assert db.get(AgentTask, task.id).status == "failed"
+
+
+def test_invalid_checkpoint_cursor_fails_before_any_resume_dispatch(job_db, monkeypatch) -> None:
+    task = _agent_task(job_db)
+    steps = [{"id": 1, "title": "Read time", "tool": "get_time", "arguments": {}, "status": "pending"}]
+    with job_db() as db:
+        current = db.get(AgentTask, task.id)
+        assert current is not None
+        current.steps_json = json.dumps(steps)
+        db.commit()
+    job_id, _, reservation, fence = _running_agent_claim(job_db, task, lease_seconds=20)
+    definition = get_agent_registry().resolve("orbit.generalist", 1)
+    cursor = start_or_resume_background_execution(
+        job_db, task_id=task.id, owner_id="owner", reservation=reservation, fence=fence,
+        agent_id=definition.agent_id, registry_version=definition.version,
+        definition_fingerprint=definition_fingerprint(definition), privacy_ceiling="local_only",
+    )
+    append_background_checkpoint(
+        job_db, task_id=task.id, owner_id="owner", reservation=reservation, fence=fence,
+        execution_id=cursor.execution_id, expected_version=cursor.version,
+        phase="step_completed", next_step_index=99, active_step_id=None, steps_json=json.dumps(steps),
+    )
+    now = utcnow()
+    with job_db() as db:
+        db.execute(update(BackgroundJob).where(BackgroundJob.id == job_id).values(
+            lease_expires_at=now - timedelta(seconds=1),
+        ))
+        db.execute(update(AgentTask).where(AgentTask.id == task.id).values(
+            execution_lease_expires_at=now - timedelta(seconds=1),
+        ))
+        db.commit()
+    worker = JobWorker(job_db, lease_seconds=20, jitter=lambda _maximum: 0)
+    assert worker.recover_expired_leases(now=now) == 1
+    with job_db() as db:
+        recovered = db.get(BackgroundJob, job_id)
+        assert recovered is not None and recovered.state == "retry_wait"
+        recovered.next_retry_at = now - timedelta(seconds=1)
+        db.commit()
+    dispatches: list[str] = []
+    monkeypatch.setattr(ToolRegistry, "_dispatch", lambda _registry, name, _args: (dispatches.append(name) or {}))
+    assert asyncio.run(worker.process_once()) is True
+    assert dispatches == []
+    with job_db() as db:
+        assert db.get(BackgroundJob, job_id).state == "failed"
+
+
+def test_checkpoint_versions_reject_stale_append_and_foreign_keys_are_valid(job_db) -> None:
+    task = _agent_task(job_db)
+    _, _, reservation, fence = _running_agent_claim(job_db, task, lease_seconds=20)
+    definition = get_agent_registry().resolve("orbit.generalist", 1)
+    cursor = start_or_resume_background_execution(
+        job_db, task_id=task.id, owner_id="owner", reservation=reservation, fence=fence,
+        agent_id=definition.agent_id, registry_version=definition.version,
+        definition_fingerprint=definition_fingerprint(definition), privacy_ceiling="local_only",
+    )
+    with pytest.raises(ExecutionFenceLost):
+        append_background_checkpoint(
+            job_db, task_id=task.id, owner_id="owner", reservation=reservation, fence=fence,
+            execution_id=cursor.execution_id, expected_version=cursor.version - 1,
+            phase="step_completed", next_step_index=1, active_step_id=None, steps_json="[]",
+        )
+    with job_db() as db:
+        db.add(AgentExecutionCheckpoint(
+            owner_id="owner", job_id=fence.job_id, task_id=task.id,
+            execution_id=cursor.execution_id, version=cursor.version,
+            ownership_generation=fence.generation, reservation_generation=reservation.generation,
+            phase="ready", next_step_index=0, task_steps_sha256=hashlib.sha256(b"[]").hexdigest(),
+            created_at=utcnow(),
+        ))
+        with pytest.raises(DBAPIError):
+            db.commit()
+        db.rollback()
+        violations = db.connection().exec_driver_sql("PRAGMA foreign_key_check").all()
+        versions = db.scalars(
+            select(AgentExecutionCheckpoint.version)
+            .where(AgentExecutionCheckpoint.execution_id == cursor.execution_id)
+        ).all()
+        assert violations == []
+        assert versions == [cursor.version]
+
+
+def test_ready_checkpoint_recovers_same_execution_before_first_dispatch(job_db) -> None:
+    task = _agent_task(job_db)
+    job_id, old_token, old_reservation, old_fence = _running_agent_claim(job_db, task, lease_seconds=20)
+    definition = get_agent_registry().resolve("orbit.generalist", 1)
+    first = start_or_resume_background_execution(
+        job_db, task_id=task.id, owner_id="owner", reservation=old_reservation, fence=old_fence,
+        agent_id=definition.agent_id, registry_version=definition.version,
+        definition_fingerprint=definition_fingerprint(definition), privacy_ceiling="local_only",
+    )
+    now = utcnow()
+    with job_db() as db:
+        db.execute(update(BackgroundJob).where(BackgroundJob.id == job_id).values(
+            lease_expires_at=now - timedelta(seconds=1),
+        ))
+        db.execute(update(AgentTask).where(AgentTask.id == task.id).values(
+            execution_lease_expires_at=now - timedelta(seconds=1),
+        ))
+        db.commit()
+    worker = JobWorker(job_db, lease_seconds=20, jitter=lambda _maximum: 0)
+    assert worker.recover_expired_leases(now=now) == 1
+    with job_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        assert job is not None and job.state == "retry_wait"
+        job.next_retry_at = now - timedelta(seconds=1)
+        db.commit()
+    claim = worker._claim_one()
+    assert claim is not None and claim[0] == job_id and claim[1] != old_token
+    _, token, generation, owner = claim
+    with job_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        assert job is not None and job.lease_expires_at is not None
+        reservation = reserve_agent_task(
+            db, task.id, owner, lease_seconds=20, lease_expires_at=job.lease_expires_at,
+        )
+        assert reservation is not None
+    fence = JobLeaseFence(
+        job_db, job_id=job_id, owner_id=owner, worker_token=token, generation=generation, lease_seconds=20,
+    )
+    fence.bind_task_reservation(reservation)
+    resumed = start_or_resume_background_execution(
+        job_db, task_id=task.id, owner_id=owner, reservation=reservation, fence=fence,
+        agent_id=definition.agent_id, registry_version=definition.version,
+        definition_fingerprint=definition_fingerprint(definition), privacy_ceiling="local_only",
+    )
+    assert resumed.execution_id == first.execution_id
+    assert resumed.next_step_index == 0
 
 
 def test_emergency_stop_cancels_job_before_checkpoint_recovery(job_db) -> None:
