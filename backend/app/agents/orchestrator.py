@@ -19,6 +19,7 @@ from app.agents.checkpoints import (
     start_or_resume_background_execution,
 )
 from app.agents.task_reservation import release_agent_task, reserve_agent_task
+from app.agents.guards import is_delegated_child_task
 from app.agents.registry import (
     KNOWN_CAPABILITIES,
     AgentDefinition,
@@ -293,6 +294,8 @@ class AgentOrchestrator:
         task = self.get_task(task_id, owner_id=owner_id)
         if not task:
             return None
+        if is_delegated_child_task(self.db, task, owner_id=owner_id):
+            raise PermissionError("Admitted delegated child tasks cannot use ordinary AgentTask execution.")
 
         if task.status in {"cancelled", "completed", "failed"}:
             return task
@@ -404,6 +407,8 @@ class AgentOrchestrator:
                 definition_fingerprint=fingerprint,
                 privacy_ceiling=effective.privacy_ceiling,
                 parent_execution_id=None,
+                root_execution_id=execution_id,
+                delegation_depth=0,
                 task_id=task_id,
                 job_id=job_id,
                 status="running",

@@ -29,6 +29,7 @@ from app.models.entities import (
 from app.tools.execution_fence import ExecutionCancelled, ExecutionFenceLost, ExecutionTimedOut
 
 logger = logging.getLogger("orbit.jobs")
+DELEGATED_CHILD_JOB_TYPE = "delegated_agent_task_execution"
 
 
 class JobExecutionError(RuntimeError):
@@ -605,6 +606,10 @@ class JobWorker:
                 select(BackgroundJob.id)
                 .where(
                     BackgroundJob.state.in_(("queued", "retry_wait")),
+                    # P2.2.4.6 admits child rows for provenance/capacity only. A
+                    # future separately authorized milestone must explicitly add
+                    # this handler before these jobs can ever be claimed.
+                    BackgroundJob.job_type != DELEGATED_CHILD_JOB_TYPE,
                     BackgroundJob.cancellation_requested_at.is_(None),
                     or_(BackgroundJob.scheduled_at.is_(None), BackgroundJob.scheduled_at <= now),
                     or_(BackgroundJob.next_retry_at.is_(None), BackgroundJob.next_retry_at <= now),
@@ -618,6 +623,7 @@ class JobWorker:
                 .where(
                     BackgroundJob.id == candidate,
                     BackgroundJob.state.in_(("queued", "retry_wait")),
+                    BackgroundJob.job_type != DELEGATED_CHILD_JOB_TYPE,
                     BackgroundJob.cancellation_requested_at.is_(None),
                     or_(BackgroundJob.scheduled_at.is_(None), BackgroundJob.scheduled_at <= now),
                     or_(BackgroundJob.next_retry_at.is_(None), BackgroundJob.next_retry_at <= now),

@@ -600,6 +600,8 @@ def test_security_models_preserve_existing_tables(test_env) -> None:
         "agent_tasks",
         "agent_executions",
         "agent_execution_checkpoints",
+            "agent_delegation_requests",
+            "agent_delegations",
         "agent_definition_versions",
         "email_drafts",
         "freelance_leads",

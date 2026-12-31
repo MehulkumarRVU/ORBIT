@@ -540,3 +540,88 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 - `git diff --check` passed. Pytest used a disposable temp directory under `backend/` because the host default temp directory is denied; temporary test files were removed afterward.
 - The full crash after a real external effect is represented with a mocked dispatch; no live external action was performed. A crash after dispatch with no committed completion remains classified as uncertain and is not replayed. Physical Windows/Tauri/WebView2 behavior and multi-process SQLite worker guarantees remain outside this automated gate.
 - Detailed methodology and case-by-case evidence: `docs/audits/P2_2_4_5_2_VERIFICATION_REPORT.md`.
+
+## P2.2.4.6 M1 — Deterministic child admission foundation
+
+**Status:** Implementation complete; end-to-end multi-agent delegation remains disabled and incomplete. This milestone does not authorize or implement child execution, parent resumption, public delegation APIs, context sharing, or parallel inference.
+
+- Added an internal `admit_children` service that derives and verifies parent identity from the persisted execution, task reservation and live job fence. It validates immutable enabled registry versions and explicit parent child allowlists; the shipped default agent still denies delegation.
+- One SQLite `BEGIN IMMEDIATE` transaction persists an immutable idempotency request, bounded child tasks/execution identities/queued jobs/lineage edges, a versioned waiting-child checkpoint, and the parent waiting transition with matching reservation/job lease release. Rollback also refunds the in-transaction daily quota update.
+- Child capabilities, tool categories, provider preference and privacy are bounded by the parent. Context sharing is fixed to none. `agent_delegate` quota is fail-closed when absent/disabled/exhausted; maximum batch/children per parent is 3, root depth is 2, root descendants and active jobs are capped at 8, and owner queue admission follows configured `ORBIT_JOB_MAX_PENDING` (default 100, valid 1-1000), using the same pending states as ordinary jobs. Child objectives are limited to 2,000 characters each / 4,000 per batch.
+- The worker excludes delegated child job types from claims. Parent cancellation and Emergency Stop cancel admitted queued children and retain append-only lineage. No child tool can run from these records.
+- Focused M1 tests: **10 passed**; full backend suite: **162 passed in 84.27s**. Desktop: **18 passed across 3 files**; TypeScript and production build passed (1,590 modules). `git diff --check` passed. Disposable SQLite only; no external effects or production DB use.
+- Report: `docs/audits/P2_2_4_6_M1_CHILD_ADMISSION_IMPLEMENTATION.md`. No stage, commit or push was performed.
+- **Next gate:** review this M1 implementation before authorizing a later child-execution milestone.
+
+## P2.2.4.6 M1.1 — Child lineage and queue-capacity blockers
+
+**Status:** Narrow remediation implemented and regression-tested. Delegation remains disabled; this does not add public admission, child execution, child-job claiming, or parent resumption.
+
+- Ordinary synchronous orchestration, ordinary background enqueue, and the atomic AgentTask reservation update reject tasks with an owner-matched admitted delegation edge (or an admitted/parented execution identity). Rejection occurs before task, execution, checkpoint, job, or quota mutation. The reservation SQL also checks owner and edge in the same update predicate.
+- Child admission reads the canonical `job_max_pending` setting and uses `JobService`'s owner-scoped `queued` / `running` / `retry_wait` accounting. Under `BEGIN IMMEDIATE`, it computes capacity after the fenced parent moves to `waiting_children`; the write lock serializes competing admissions with ordinary enqueue.
+- Parent checkpoint admission now requires matching job/task IDs, exact current lease and reservation generations, and an explicitly safe checkpoint phase. This closes the review's checkpoint-provenance gap for M1 admission.
+- Tests cover the reproduced sync consumption path, ordinary enqueue/reservation rejection with unchanged lineage, configured capacities 25/100/125 at and beyond the boundary, concurrent capacity-2 admissions, and trigger-injected failure rollback.
+- Report: `docs/audits/P2_2_4_6_M1_1_BLOCKER_REMEDIATION.md`. Nested root-edge cross-checking and representative pre-M1 migration coverage remain deferred; no historical lineage is inferred. No stage, commit, or push was performed.
+
+## P2.2.4.6 M1.3 — Lineage and migration assurance
+
+**Status:** Targeted assurance implemented and tested. Delegation remains disabled; child execution, worker claiming and parent resumption remain unavailable.
+
+- Nested admission now proves a non-root parent through exactly one canonical incoming `AgentDelegation` edge. It checks owner, parent/child execution and task identity, child job, root, depth, definition/privacy identity, request linkage, yielded ancestor state, and the append-only waiting-child checkpoint. Missing, cross-owner, mismatched, stale, or ambiguous edge state fails closed inside the `BEGIN IMMEDIATE` admission transaction.
+- A representative pre-M1 SQLite DDL fixture was exported by running the committed P2.2.4.5.2 revision `eb6d089dcc8a167f0fb0cee8d1fbdd9954c6adc2` `init_db` against an empty disposable database. Migration tests preserve representative conversations/messages, memory, tasks, executions, jobs, checkpoints, and audit rows; root executions are self-rooted; an execution with an unprovable missing parent remains root-null and cannot satisfy the root admission predicate. Re-running migration is idempotent; indexes, constraints, FKs and `foreign_key_check` are verified.
+- Focused nested lineage/migration tests: **10 passed**; focused delegation + jobs: **91 passed**; full backend: **178 passed**. Desktop, TypeScript, production build, and `git diff --check` results are recorded in `docs/audits/P2_2_4_6_M1_3_LINEAGE_MIGRATION_ASSURANCE.md`.
+- No migration implementation was changed; fixture provenance and additive upgrade behavior are documented. The SQLite `ALTER TABLE` limitation remains: existing `agent_executions` tables do not gain a `root_execution_id` FK from this additive migration. Runtime checks remain mandatory.
+- No stage, commit, push, reset, cleanup, or discard was performed.
+
+## P2.2.4.6 M1.5 — Child-batch integrity remediation
+
+**Status:** Implemented and regression-tested. Delegation remains disabled; child execution, worker claiming, public admission, and parent resumption remain unavailable.
+
+- A shared validator now checks persisted batches inside the existing `BEGIN IMMEDIATE` transaction for both nested admission and idempotent replay. It requires exactly `child_count` edges with contiguous ordered ordinals, validates owner and parent/root/step/checkpoint identity, verifies each child task, execution, and job linkage against its edge, checks pinned registry fingerprints and permission/privacy ceilings, and reconstructs the canonical ordered request digest from persisted task objectives.
+- Each new immutable request stores an ordered manifest of generated delegation/task/job/execution IDs. Startup adds the nullable manifest column to existing M1 SQLite databases without rewriting old request rows. A legacy request with no manifest fails closed for nested admission/replay; no historical child identity is inferred or silently repaired.
+- Replay returns the original complete batch only when the persisted request, yielded checkpoint, edges, tasks, executions, jobs, and digest agree. It rejects incomplete or inconsistent rows without repairing them, changing parent/checkpoint state, or charging quota. A valid concurrent replay remains serialized and does not double-charge.
+- Added adversarial tests for changed child content, missing and extra edges, duplicate child agent identity, replaced child task identity, reordered membership, parent/root/depth/owner/request/checkpoint drift, child execution mismatch, definition-version mismatch, permission/privacy widening, context widening, valid concurrent replay, injected admission rollback, and safe additive migration of an earlier M1 database. Existing M1/M1.1 and historical migration tests remain in the suite.
+- Focused integrity tests: **21 passed**; delegation suite: **47 passed**; delegation + jobs: **112 passed**; full backend: **199 passed**. Desktop: **18 passed across 3 files**; TypeScript check and production build passed (1,590 modules). `git diff --check` passed.
+- One additive nullable SQLite column and no dependency changes. README and TECH now describe the integrity checks and keep the disabled-feature limits explicit. Full details: `docs/audits/P2_2_4_6_M1_5_CHILD_BATCH_INTEGRITY_REMEDIATION.md`.
+- Existing additive-migration FK limitation remains: `root_execution_id` does not gain a self-FK on upgraded SQLite databases. Runtime lineage checks remain mandatory. No stage, commit, push, reset, cleanup, or discard was performed.
+
+## P2.2.4.6 M1.7 — Delegation status integrity remediation
+
+**Status:** Shared lifecycle validation implemented; delegation remains disabled. No public admission API, child worker claiming/execution, parent resumption, or parallel inference was added.
+
+- Nested admission and idempotent replay now use the same persisted child-batch lifecycle predicate inside the existing `BEGIN IMMEDIATE` transaction. A successful result requires an `admitted` edge and either a coherent queued child (planned task, admitted execution, no lease/worker/cancellation/retry/terminal metadata) or a coherent running child with matching owner/generation and live, bounded job/task leases. Parent execution/task/job and the exact waiting-child checkpoint must still be in the yielded state already required by the batch validator.
+- The current M1 state machine creates edges as `admitted`; owner cancellation and Emergency Stop transition them to `cancelled` while terminalizing the yielded parent and admitted children. No current source path transitions an edge to `running`, `failed`, or `expired`; such values are rejected. A coherent running child record with an admitted edge is retained for nested lineage validation. The child worker remains unable to claim these jobs.
+- Regression coverage includes the M1.6 cancelled-edge replay, failed/expired/unsupported-running edge states, mixed edge states, nested/replay lifecycle parity, retry-wait/cancellation-requested children, expired leases, valid replay/nested admission, concurrent replay without double quota, and unchanged protected-state snapshots after rejection.
+- Focused lifecycle/integrity/lineage selection: **38 passed, 20 deselected**; delegation plus jobs: **123 passed**; full backend: **210 passed**. Desktop: **18 passed across 3 files**; TypeScript and production build passed. The initial full backend run found two test-fixture issues (missing queued cancellation metadata rejection and an illegal direct SQLite state transition); both were corrected before the final passing run. `git diff --check` passed. Full commands and results are in the M1.7 report.
+- No schema migration or dependency change. Report: `docs/audits/P2_2_4_6_M1_7_DELEGATION_STATUS_REMEDIATION.md`. Existing additive-migration self-FK limitation and single-process SQLite scope remain. Next gate: review this remediation; M2 is not started.
+
+## P2.2.4.6 M1.8 — Independent lifecycle verification
+
+**Status:** **BLOCK**. The M1.6 cancelled-edge replay is independently verified as fixed, but M1.7 lifecycle integrity has one remaining Medium finding. M2 remains unauthorized and unstarted.
+
+- The shared validator is used by replay and nested admission inside the service transaction. The exact cancelled-edge replay rejects and preserves protected state. Failed/expired/unsupported edge statuses and inconsistent child job states are also covered by disposable-SQLite regressions.
+- An independent disposable-database probe changed a queued child's job and execution ownership generations from their admission value `0` to `5`, without changing the queued/planned/admitted statuses or adding a worker/lease. Idempotent replay still returned one child ID. The queued lifecycle predicate does not currently validate ownership-generation or attempt/start metadata, although M1 admission initializes generation and attempt values to zero and child jobs cannot be claimed.
+- The gap has no current tool-dispatch route because delegated child jobs remain excluded from worker claims, but it violates fail-closed lifecycle integrity. Close and independently verify the queued generation/attempt invariant before M1 can be approved.
+- Verification: focused lifecycle/integrity **38 passed**; cancelled-edge case **1 passed**; delegation + jobs **123 passed**; full backend **210 passed**; desktop **18 passed across 3 files**; TypeScript and production build passed. Full details and reproduction: `docs/audits/P2_2_4_6_M1_8_INDEPENDENT_VERIFICATION.md`.
+- No application code, schema, migration, dependency, test, or feature changes were made. Only the independent report and this status entry were added; existing worktree changes were preserved. No Git operations were performed.
+
+## P2.2.4.6 M1.9 — Queued generation integrity remediation
+
+**Status:** Implemented and regression-tested. Delegated child execution, worker claiming, public admission, parent resumption, and M2 remain unavailable.
+
+- New immutable child manifests pin initial job ownership, AgentExecution ownership, and AgentTask reservation generations to zero. Queued validation now requires those exact generation values and initial no-claim metadata (no reservation/worker token or lease, zero job attempts, no start/retry/cancellation/completion state).
+- Job ownership generation and AgentExecution ownership generation remain equal during a claimed run; task reservation generation is a separate ownership domain and is not required to equal the job generation. The running-state predicate requires positive matching job/execution generations, a positive task reservation generation, live bounded leases, tokens, and start/attempt metadata.
+- M1.5 identity-only manifests remain compatible only for the exact unclaimed generation-zero queued state. Missing identity manifests and malformed/partial generation pins fail closed. No schema migration or dependency was added.
+- Tests cover independent and combined job/execution generation tampering, task reservation generation drift, stale generation, malformed/missing pins, valid legacy replay at zero, valid queued replay, valid nested admission with distinct job/task generations, concurrency/quota behavior, and state preservation after rejection.
+- Verification: generation-focused **11 passed**; lifecycle/lineage/migration-focused **50 passed**; delegation + jobs **133 passed**; full backend **220 passed**; desktop **18 passed across 3 files**; TypeScript and production build passed. `git diff --check` is recorded in the M1.9 report.
+- Report: `docs/audits/P2_2_4_6_M1_9_GENERATION_INTEGRITY_REMEDIATION.md`. Existing single-process SQLite and additive self-FK limitations remain. No changes were staged, committed, or pushed.
+
+## P2.2.4.6 M1.11 — Running checkpoint provenance remediation
+
+**Status:** Implemented and regression-tested. Delegation remains disabled; child execution, worker claiming, public admission, and parent resumption remain unavailable.
+
+- The durable execution path creates or resumes an AgentExecution and appends its first/current checkpoint in one `BEGIN IMMEDIATE` transaction before orchestration dispatch. There is no supported running-without-checkpoint transition. Current running phases are `ready`, `attempt_started`, `dispatching`, and `step_completed`; `terminal` and `waiting_child` are not valid for a running child.
+- Shared nested-admission and replay validation now requires the exact latest child checkpoint at the execution's current version, with exactly one row for that version. It checks owner/task/job/execution links, matching job and execution ownership generations, matching task reservation generation, valid phase/cursor/active-step shape, and the task-step digest. Missing, stale, mismatched, duplicated, malformed, or unsafe checkpoints fail closed inside the existing `BEGIN IMMEDIATE` path.
+- Regression coverage reproduces the M1.10 missing-checkpoint replay and tests wrong owner/execution/task/job, generation mismatch, stale/duplicate versions, invalid phase, malformed digest, supported live phases, nested admission rejection, queued replay, and state preservation.
+- Verification: checkpoint-focused **16 passed**; generation-focused **13 passed**; lifecycle/replay/lineage/migration-focused **66 passed**; delegation + jobs **149 passed**; full backend **236 passed**; desktop **18 passed across 3 files**; TypeScript and production build passed (1,590 modules). `git diff --check` passed.
+- No schema or dependency change. Child jobs remain excluded from worker claims. Full details and commands: `docs/audits/P2_2_4_6_M1_11_CHECKPOINT_PROVENANCE_REMEDIATION.md`. M2 was not started; no changes were staged, committed, or pushed.

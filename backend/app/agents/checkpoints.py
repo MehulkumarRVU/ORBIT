@@ -156,6 +156,8 @@ def start_or_resume_background_execution(
                     definition_fingerprint=definition_fingerprint,
                     privacy_ceiling=privacy_ceiling,
                     parent_execution_id=None,
+                    root_execution_id=None,
+                    delegation_depth=0,
                     task_id=task_id,
                     job_id=fence.job_id,
                     status="running",
@@ -164,6 +166,7 @@ def start_or_resume_background_execution(
                     started_at=now,
                 )
                 db.add(execution)
+                execution.root_execution_id = execution.id
                 db.flush()
                 task.last_execution_id = execution.id
                 version = 0

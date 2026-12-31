@@ -4,12 +4,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import or_, update
+from sqlalchemy import exists, or_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.jobs.service import utcnow
-from app.models.entities import AgentTask
+from app.models.entities import AgentDelegation, AgentTask
 from app.tools.execution_fence import ExecutionFenceLost
 
 
@@ -72,9 +72,14 @@ def reserve_agent_task(
         update(AgentTask)
         .where(
             AgentTask.id == task_id,
+            AgentTask.owner_id == owner_id,
             # An expired running task has an uncertain side-effect outcome. Do not
             # automatically reclaim it; require a fresh task/review rather than risk replay.
             AgentTask.status.in_(("planned", "awaiting_approval")),
+            ~exists().where(
+                AgentDelegation.owner_id == owner_id,
+                AgentDelegation.child_task_id == AgentTask.id,
+            ),
             or_(
                 AgentTask.execution_token.is_(None),
                 AgentTask.execution_lease_expires_at.is_(None),

@@ -147,6 +147,34 @@ def init_db(target_engine: Engine | None = None) -> None:
                 connection.exec_driver_sql(
                     "ALTER TABLE agent_executions ADD COLUMN ownership_generation INTEGER NOT NULL DEFAULT 0"
                 )
+            if "root_execution_id" not in execution_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_executions ADD COLUMN root_execution_id VARCHAR(36)"
+                )
+            if "delegation_depth" not in execution_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_executions ADD COLUMN delegation_depth INTEGER NOT NULL DEFAULT 0"
+                )
+            connection.exec_driver_sql(
+                "UPDATE agent_executions SET root_execution_id = id "
+                "WHERE root_execution_id IS NULL AND parent_execution_id IS NULL"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_agent_executions_root_execution_id "
+                "ON agent_executions (root_execution_id)"
+            )
+            checkpoint_columns = {
+                row[1] for row in connection.exec_driver_sql("PRAGMA table_info(agent_execution_checkpoints)").all()
+            }
+            if "delegation_request_id" not in checkpoint_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_execution_checkpoints ADD COLUMN delegation_request_id VARCHAR(36) "
+                    "REFERENCES agent_delegation_requests(id) ON DELETE RESTRICT"
+                )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_agent_execution_checkpoints_delegation_request_id "
+                "ON agent_execution_checkpoints (delegation_request_id)"
+            )
             tool_execution_columns = {
                 row[1] for row in connection.exec_driver_sql("PRAGMA table_info(tool_executions)").all()
             }
@@ -224,6 +252,24 @@ def init_db(target_engine: Engine | None = None) -> None:
                 connection.exec_driver_sql(
                     "ALTER TABLE background_jobs ADD COLUMN cancellation_requested_at DATETIME"
                 )
+            connection.exec_driver_sql("DROP INDEX IF EXISTS uq_background_jobs_active_resource")
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_background_jobs_active_resource "
+                "ON background_jobs (owner_id, job_type, resource_key) "
+                "WHERE state IN ('queued', 'running', 'retry_wait', 'waiting_children') AND resource_key <> ''"
+            )
+            delegation_request_columns = {
+                row[1] for row in connection.exec_driver_sql(
+                    "PRAGMA table_info(agent_delegation_requests)"
+                ).all()
+            }
+            if "child_manifest_json" not in delegation_request_columns:
+                # Existing M1 request rows cannot prove original generated child IDs.
+                # Keep them NULL and let admission/replay fail closed; never infer or
+                # rewrite historical identities during startup.
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_delegation_requests ADD COLUMN child_manifest_json TEXT"
+                )
             connection.exec_driver_sql(
                 """
                 CREATE TRIGGER IF NOT EXISTS tool_executions_no_update
@@ -260,17 +306,37 @@ def init_db(target_engine: Engine | None = None) -> None:
                 END
                 """
             )
+            connection.exec_driver_sql("DROP TRIGGER IF EXISTS background_jobs_valid_state_transition")
             connection.exec_driver_sql(
                 """
-                CREATE TRIGGER IF NOT EXISTS background_jobs_valid_state_transition
+                CREATE TRIGGER background_jobs_valid_state_transition
                 BEFORE UPDATE OF state ON background_jobs
                 WHEN OLD.state <> NEW.state AND NOT (
                     (OLD.state = 'queued' AND NEW.state IN ('running', 'cancelled')) OR
-                    (OLD.state = 'running' AND NEW.state IN ('retry_wait', 'succeeded', 'failed', 'cancelled')) OR
-                    (OLD.state = 'retry_wait' AND NEW.state IN ('running', 'failed', 'cancelled'))
+                    (OLD.state = 'running' AND NEW.state IN ('retry_wait', 'waiting_children', 'succeeded', 'failed', 'cancelled')) OR
+                    (OLD.state = 'retry_wait' AND NEW.state IN ('running', 'failed', 'cancelled')) OR
+                    (OLD.state = 'waiting_children' AND NEW.state IN ('cancelled', 'failed'))
                 )
                 BEGIN
                     SELECT RAISE(ABORT, 'invalid background job state transition');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_delegation_requests_no_update
+                BEFORE UPDATE ON agent_delegation_requests
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_delegation_requests are immutable');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_delegation_requests_no_delete
+                BEFORE DELETE ON agent_delegation_requests
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_delegation_requests are immutable');
                 END
                 """
             )

@@ -21,7 +21,7 @@ PrivacyCeiling = Literal["local_only", "cloud_allowed"]
 
 def _definition_payload(definition: AgentDefinition) -> dict[str, object]:
     """Canonical representation of every definition field that can affect behavior."""
-    return {
+    payload: dict[str, object] = {
         "fingerprint_schema": 1,
         "agent_id": definition.agent_id,
         "display_name": definition.display_name,
@@ -35,6 +35,13 @@ def _definition_payload(definition: AgentDefinition) -> dict[str, object]:
         "version": definition.version,
         "context_access": definition.context_access,
     }
+    # Version 1 definitions predate delegation. Omitting the deny-by-default empty
+    # policy preserves their historical fingerprint; any delegation-capable entry
+    # must explicitly opt into schema 1 and is fingerprinted with its child allowlist.
+    if definition.delegation_policy_version > 0:
+        payload["delegation_policy_version"] = definition.delegation_policy_version
+        payload["allowed_child_agent_ids"] = list(definition.allowed_child_agent_ids)
+    return payload
 
 
 def definition_fingerprint(definition: AgentDefinition) -> str:
@@ -91,6 +98,8 @@ class AgentDefinition:
     enabled: bool = True
     version: int = 1
     context_access: Literal["none"] = "none"
+    delegation_policy_version: int = 0
+    allowed_child_agent_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*", self.agent_id):
@@ -124,6 +133,19 @@ class AgentDefinition:
             raise ValueError("Preferred model identifier is invalid.")
         if self.context_access != "none":
             raise ValueError("Agent context access must remain deny-by-default in this phase.")
+        if self.delegation_policy_version not in {0, 1}:
+            raise ValueError("Agent delegation policy version is unsupported.")
+        if not isinstance(self.allowed_child_agent_ids, tuple):
+            raise ValueError("Allowed child agent IDs must be an immutable tuple.")
+        if self.delegation_policy_version == 0 and self.allowed_child_agent_ids:
+            raise ValueError("A child allowlist requires an explicit delegation policy version.")
+        if self.delegation_policy_version == 1:
+            if not self.allowed_child_agent_ids:
+                raise ValueError("A delegation-capable agent must declare an explicit child allowlist.")
+            if len(set(self.allowed_child_agent_ids)) != len(self.allowed_child_agent_ids):
+                raise ValueError("Agent child allowlist contains duplicates.")
+            if any(not re.fullmatch(r"[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*", item) for item in self.allowed_child_agent_ids):
+                raise ValueError("Allowed child agent IDs must be stable lowercase identifiers.")
 
 
 @dataclass(frozen=True, slots=True)

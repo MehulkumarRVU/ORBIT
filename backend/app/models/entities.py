@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
@@ -168,6 +168,10 @@ class AgentExecution(Base):
     definition_fingerprint: Mapped[str] = mapped_column(String(64), default="")
     privacy_ceiling: Mapped[str] = mapped_column(String(20), default="local_only")
     parent_execution_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    root_execution_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    delegation_depth: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     task_id: Mapped[str] = mapped_column(String(36), index=True)
     job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(20), default="running", index=True)
@@ -202,10 +206,105 @@ class AgentExecutionCheckpoint(Base):
     version: Mapped[int] = mapped_column(Integer)
     ownership_generation: Mapped[int] = mapped_column(Integer)
     reservation_generation: Mapped[int] = mapped_column(Integer)
-    phase: Mapped[str] = mapped_column(String(30))  # ready | attempt_started | dispatching | step_completed | terminal
+    phase: Mapped[str] = mapped_column(String(30))  # ready | attempt_started | dispatching | step_completed | waiting_child | terminal
     next_step_index: Mapped[int] = mapped_column(Integer, default=0)
     active_step_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     task_steps_sha256: Mapped[str] = mapped_column(String(64))
+    delegation_request_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_delegation_requests.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+
+
+class AgentDelegationRequest(Base):
+    """Immutable idempotency record for one server-authorized child admission batch."""
+
+    __tablename__ = "agent_delegation_requests"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_id", "parent_execution_id", "parent_step_id", "request_key",
+            name="uq_agent_delegation_request_key",
+        ),
+        UniqueConstraint(
+            "parent_execution_id", "parent_checkpoint_version", "parent_step_id",
+            name="uq_agent_delegation_parent_checkpoint_step",
+        ),
+        Index("ix_agent_delegation_requests_owner_parent", "owner_id", "parent_execution_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    parent_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), index=True
+    )
+    parent_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    parent_job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("background_jobs.id", ondelete="RESTRICT"), index=True
+    )
+    parent_step_id: Mapped[int] = mapped_column(Integer)
+    parent_checkpoint_version: Mapped[int] = mapped_column(Integer)
+    request_key: Mapped[str] = mapped_column(String(120))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    child_count: Mapped[int] = mapped_column(Integer)
+    # Additive M1.5 identity pin. NULL on legacy rows that predate this guarantee;
+    # admission/replay must fail closed for those rows instead of inferring IDs.
+    child_manifest_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="admitted")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+
+
+class AgentDelegation(Base):
+    """Canonical, owner-scoped lineage edge for one admitted child (not yet dispatchable)."""
+
+    __tablename__ = "agent_delegations"
+    __table_args__ = (
+        UniqueConstraint("request_id", "child_ordinal", name="uq_agent_delegation_request_ordinal"),
+        UniqueConstraint("child_task_id", name="uq_agent_delegation_child_task"),
+        UniqueConstraint("child_job_id", name="uq_agent_delegation_child_job"),
+        UniqueConstraint("child_execution_id", name="uq_agent_delegation_child_execution"),
+        Index("ix_agent_delegations_owner_parent_status", "owner_id", "parent_execution_id", "status"),
+        Index("ix_agent_delegations_root_status", "root_execution_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    request_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_delegation_requests.id", ondelete="RESTRICT"), index=True
+    )
+    child_ordinal: Mapped[int] = mapped_column(Integer)
+    root_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), index=True
+    )
+    parent_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), index=True
+    )
+    parent_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    parent_step_id: Mapped[int] = mapped_column(Integer)
+    parent_checkpoint_version: Mapped[int] = mapped_column(Integer)
+    child_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    child_job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("background_jobs.id", ondelete="RESTRICT"), index=True
+    )
+    child_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), index=True
+    )
+    child_agent_id: Mapped[str] = mapped_column(String(100))
+    definition_version: Mapped[int] = mapped_column(Integer)
+    definition_fingerprint: Mapped[str] = mapped_column(String(64))
+    depth: Mapped[int] = mapped_column(Integer)
+    effective_tool_categories_json: Mapped[str] = mapped_column(Text)
+    effective_tool_ids_json: Mapped[str] = mapped_column(Text)
+    provider_preference: Mapped[str] = mapped_column(String(20))
+    privacy_ceiling: Mapped[str] = mapped_column(String(20))
+    context_access: Mapped[str] = mapped_column(String(20), default="none", server_default=text("'none'"))
+    context_grant_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="admitted")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
 
 
@@ -221,7 +320,7 @@ class BackgroundJob(Base):
             "job_type",
             "resource_key",
             unique=True,
-            sqlite_where=text("state IN ('queued', 'running', 'retry_wait') AND resource_key <> ''"),
+            sqlite_where=text("state IN ('queued', 'running', 'retry_wait', 'waiting_children') AND resource_key <> ''"),
         ),
         Index("ix_background_jobs_claim", "state", "scheduled_at", "next_retry_at"),
     )

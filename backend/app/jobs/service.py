@@ -11,25 +11,47 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.entities import AgentTask, BackgroundJob, BackgroundJobEvent
+from app.agents.guards import is_delegated_child_task
+from app.models.entities import (
+    AgentDelegation,
+    AgentExecution,
+    AgentTask,
+    BackgroundJob,
+    BackgroundJobEvent,
+)
 from app.security.authority import SecurityAuthority
 from app.security.emergency_stop import ensure_control_state
 
-JOB_STATES = {"queued", "running", "retry_wait", "succeeded", "failed", "cancelled"}
+JOB_STATES = {"queued", "running", "retry_wait", "waiting_children", "succeeded", "failed", "cancelled"}
 TERMINAL_STATES = {"succeeded", "failed", "cancelled"}
 TRANSITIONS: dict[str, set[str]] = {
     "queued": {"running", "cancelled"},
-    "running": {"retry_wait", "succeeded", "failed", "cancelled"},
+    "running": {"retry_wait", "waiting_children", "succeeded", "failed", "cancelled"},
     "retry_wait": {"running", "failed", "cancelled"},
+    "waiting_children": {"cancelled", "failed"},
     "succeeded": set(),
     "failed": set(),
     "cancelled": set(),
 }
 _IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,120}$")
+PENDING_JOB_STATES = ("queued", "running", "retry_wait")
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def count_pending_jobs(db: Session, owner_id: str) -> int:
+    """Use the same owner-scoped capacity states for every job admission path."""
+    return int(
+        db.scalar(
+            select(func.count()).select_from(BackgroundJob).where(
+                BackgroundJob.owner_id == owner_id,
+                BackgroundJob.state.in_(PENDING_JOB_STATES),
+            )
+        )
+        or 0
+    )
 
 
 class JobConflictError(ValueError):
@@ -106,6 +128,16 @@ class JobService:
                 self.db.commit()
             self.db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
+        task = self.db.scalar(
+            select(AgentTask).where(AgentTask.id == task_id, AgentTask.owner_id == owner_id)
+        )
+        if task is None:
+            self.db.rollback()
+            raise LookupError("Agent task not found.")
+        if is_delegated_child_task(self.db, task, owner_id=owner_id):
+            self.db.rollback()
+            raise JobConflictError("Admitted delegated child tasks cannot be enqueued through ordinary job execution.")
+
         validated_input = json.dumps({"task_id": task_id, "approval_ids": approval_ids}, separators=(",", ":"))
 
         decision = SecurityAuthority(self.db).authorize(
@@ -134,21 +166,10 @@ class JobService:
             self.db.rollback()
             raise JobConflictError("Idempotency key was already used for another job.")
 
-        task = self.db.scalar(select(AgentTask).where(
-            AgentTask.id == task_id, AgentTask.owner_id == owner_id
-        ))
-        if task is None:
-            self.db.rollback()
-            raise LookupError("Agent task not found.")
         if task.status not in {"planned", "awaiting_approval"}:
             self.db.rollback()
             raise JobConflictError("Agent task is not in an executable state.")
-        pending = self.db.scalar(
-            select(func.count()).select_from(BackgroundJob).where(
-                BackgroundJob.owner_id == owner_id,
-                BackgroundJob.state.in_(("queued", "running", "retry_wait")),
-            )
-        ) or 0
+        pending = count_pending_jobs(self.db, owner_id)
         if pending >= self.max_pending:
             self.db.rollback()
             raise JobConflictError("The background job queue is full.")
@@ -221,15 +242,77 @@ class JobService:
             raise JobConflictError("A terminal job cannot be cancelled again.")
 
         now = utcnow()
-        if job.state in {"queued", "retry_wait"}:
+        if job.state in {"queued", "retry_wait", "waiting_children"}:
             job.cancellation_requested_at = now
             transition_job(
                 self.db,
                 job,
                 "cancelled",
                 event_type="cancelled_by_owner",
-                detail="Owner cancelled the job before execution.",
+                detail=(
+                    "Owner cancelled the waiting parent and admitted children."
+                    if job.state == "waiting_children"
+                    else "Owner cancelled the job before execution."
+                ),
             )
+            if job.state == "cancelled" and job.job_type == "agent_task_execution":
+                parent_task = self.db.scalar(
+                    select(AgentTask).where(
+                        AgentTask.id == job.resource_key,
+                        AgentTask.owner_id == owner_id,
+                        AgentTask.status == "waiting_children",
+                    )
+                )
+                if parent_task is not None and parent_task.last_execution_id:
+                    execution = self.db.scalar(
+                        select(AgentExecution).where(
+                            AgentExecution.id == parent_task.last_execution_id,
+                            AgentExecution.owner_id == owner_id,
+                            AgentExecution.status == "waiting_children",
+                        )
+                    )
+                    parent_task.status = "cancelled"
+                    parent_task.result_summary = "Parent execution and admitted children were cancelled by the owner."
+                    parent_task.updated_at = now
+                    if execution is not None:
+                        execution.status = "cancelled"
+                        execution.error_classification = "owner_cancelled"
+                        execution.completed_at = now
+                    edges = list(self.db.scalars(
+                        select(AgentDelegation).where(
+                            AgentDelegation.owner_id == owner_id,
+                            AgentDelegation.parent_execution_id == parent_task.last_execution_id,
+                            AgentDelegation.status == "admitted",
+                        )
+                    ).all())
+                    for edge in edges:
+                        child_job = self.db.scalar(select(BackgroundJob).where(
+                            BackgroundJob.id == edge.child_job_id,
+                            BackgroundJob.owner_id == owner_id,
+                            BackgroundJob.state == "queued",
+                        ))
+                        if child_job is not None:
+                            transition_job(
+                                self.db, child_job, "cancelled", event_type="cancelled_by_parent",
+                                detail="Admitted child was cancelled with its waiting parent.",
+                            )
+                        child_task = self.db.scalar(select(AgentTask).where(
+                            AgentTask.id == edge.child_task_id, AgentTask.owner_id == owner_id,
+                        ))
+                        if child_task is not None and child_task.status in {"planned", "awaiting_approval"}:
+                            child_task.status = "cancelled"
+                            child_task.result_summary = "Admitted child was cancelled with its parent."
+                            child_task.updated_at = now
+                        child_execution = self.db.scalar(select(AgentExecution).where(
+                            AgentExecution.id == edge.child_execution_id,
+                            AgentExecution.owner_id == owner_id,
+                            AgentExecution.status == "admitted",
+                        ))
+                        if child_execution is not None:
+                            child_execution.status = "cancelled"
+                            child_execution.error_classification = "parent_cancelled"
+                            child_execution.completed_at = now
+                        edge.status = "cancelled"
         elif job.state == "running":
             if job.cancellation_requested_at is None:
                 job.cancellation_requested_at = now

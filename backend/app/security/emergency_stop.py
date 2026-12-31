@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.models.entities import (
     AgentExecution,
     AgentTask,
+    AgentDelegation,
     ApprovalRequest,
     BackgroundJob,
     BackgroundJobEvent,
@@ -74,7 +75,9 @@ def trigger_emergency_stop(
     # Cancel all queued/planned/awaiting/running agent tasks
     task_res = db.execute(
         update(AgentTask)
-        .where(AgentTask.status.in_(["planned", "awaiting_approval", "running"]))
+        .where(AgentTask.status.in_(
+            ["planned", "awaiting_approval", "running", "waiting_children"]
+        ))
         .values(
             status="cancelled",
             requires_approval=False,
@@ -85,7 +88,7 @@ def trigger_emergency_stop(
     cancelled_tasks = int(task_res.rowcount or 0)
     db.execute(
         update(AgentExecution)
-        .where(AgentExecution.status == "running")
+        .where(AgentExecution.status.in_(["running", "waiting_children", "admitted"]))
         .values(status="cancelled", error_classification="emergency_stop", completed_at=now)
     )
 
@@ -93,7 +96,9 @@ def trigger_emergency_stop(
     # already dispatched may finish; this state does not claim to undo it.
     queued_jobs = list(
         db.scalars(
-            select(BackgroundJob).where(BackgroundJob.state.in_(["queued", "retry_wait", "running"]))
+            select(BackgroundJob).where(
+                BackgroundJob.state.in_(["queued", "retry_wait", "running", "waiting_children"])
+            )
         ).all()
     )
     for job in queued_jobs:
@@ -112,6 +117,14 @@ def trigger_emergency_stop(
                 detail="Job fenced by global Emergency Stop; an already-dispatched action may finish.",
             )
         )
+
+    # M1 delegation admissions are queued but intentionally undispatchable. E-stop
+    # still terminalizes their edge so no admitted child appears live after the stop.
+    db.execute(
+        update(AgentDelegation)
+        .where(AgentDelegation.status == "admitted")
+        .values(status="cancelled")
+    )
 
     # Cancel all pending and unconsumed approved requests
     app_res = db.execute(
