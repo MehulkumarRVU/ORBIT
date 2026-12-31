@@ -702,6 +702,40 @@ def test_valid_nested_parent_lineage_is_proven_by_canonical_edge(delegation_db) 
         )) == 2
 
 
+@pytest.mark.parametrize("corruption", ["cancelled", "missing", "mismatched"])
+def test_nested_replay_rejects_invalid_incoming_lineage_without_mutation(delegation_db, corruption: str) -> None:
+    registry, context, reservation, fence, cursor, incoming_child, _root_context = _running_nested_parent(delegation_db)
+    request_key = f"nested-replay-lineage-{corruption}"
+    children = (ChildAdmission("orbit.grandchild", 1, "Replay must prove its incoming lineage."),)
+    admitted = admit_children(
+        delegation_db, parent_context=context, parent_reservation=reservation, parent_fence=fence,
+        parent_step_id=0, expected_checkpoint_version=cursor.version, request_key=request_key,
+        children=children, registry=registry,
+    )
+
+    with delegation_db() as db:
+        incoming_edge = db.get(AgentDelegation, incoming_child.delegation_id)
+        assert incoming_edge is not None
+        if corruption == "cancelled":
+            incoming_edge.status = "cancelled"
+        elif corruption == "missing":
+            db.delete(incoming_edge)
+        else:
+            incoming_edge.root_execution_id = context.execution_id
+        db.commit()
+
+    before_replay = _protected_state_snapshot(delegation_db)
+    with pytest.raises(DelegationAdmissionError):
+        admit_children(
+            delegation_db, parent_context=context, parent_reservation=reservation, parent_fence=fence,
+            parent_step_id=0, expected_checkpoint_version=cursor.version, request_key=request_key,
+            children=children, registry=registry,
+        )
+
+    assert admitted.children
+    assert _protected_state_snapshot(delegation_db) == before_replay
+
+
 @pytest.mark.parametrize(
     "corruption",
     [

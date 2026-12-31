@@ -132,10 +132,10 @@ def _valid_child_lifecycle(
 ) -> bool:
     """Accept only a live, coherent child batch while the parent is yielded.
 
-    M1 has no child-job claim path, so persisted edges remain ``admitted``. A
-    running record is accepted only when its current append-only checkpoint proves
-    the execution, job, task, ownership and reservation generations. A future edge
-    lifecycle transition must update this shared contract deliberately.
+    M1 has no child-job claim path, so persisted edges remain ``admitted``. Running
+    and yielded nested-parent records are accepted only when their current
+    append-only checkpoint proves execution, job, task, ownership and reservation
+    generations. A future edge lifecycle transition must update this contract.
     """
     admitted = (
         edge.status == "admitted"
@@ -225,7 +225,53 @@ def _valid_child_lifecycle(
         and execution.started_at is not None
         and execution.completed_at is None
     )
-    return admitted or running
+    yielded_checkpoint = bool(
+        checkpoint is not None
+        and checkpoint.owner_id == edge.owner_id
+        and checkpoint.job_id == job.id
+        and checkpoint.task_id == task.id
+        and checkpoint.execution_id == execution.id
+        and checkpoint.version == execution.checkpoint_version
+        and checkpoint.ownership_generation == job.ownership_generation == execution.ownership_generation
+        and checkpoint.reservation_generation == task.execution_generation
+        and checkpoint.phase == "waiting_child"
+        and isinstance(checkpoint.delegation_request_id, str)
+        and bool(checkpoint.delegation_request_id)
+        and type(checkpoint.next_step_index) is int
+        and isinstance(steps, list)
+        and 0 <= checkpoint.next_step_index < len(steps)
+        and type(checkpoint.active_step_id) is int
+        and isinstance(steps[checkpoint.next_step_index], dict)
+        and steps[checkpoint.next_step_index].get("id") == checkpoint.active_step_id
+        and checkpoint.task_steps_sha256 == _steps_digest(task.steps_json or "[]")
+    ) if checkpoint is not None else False
+    waiting_children = (
+        generation_pinned
+        and yielded_checkpoint
+        and edge.status == "admitted"
+        and task.status == "waiting_children"
+        and task.last_execution_id == execution.id
+        and task.execution_owner_id is None
+        and task.execution_token is None
+        and task.execution_generation > 0
+        and task.execution_lease_expires_at is None
+        and execution.status == "waiting_children"
+        and execution.delegation_depth < 2
+        and execution.started_at is not None
+        and execution.completed_at is None
+        and execution.checkpoint_version > 0
+        and job.state == "waiting_children"
+        and job.ownership_generation == execution.ownership_generation
+        and job.ownership_generation > _ADMISSION_GENERATION_PINS["job"]
+        and job.worker_token is None
+        and job.lease_expires_at is None
+        and job.cancellation_requested_at is None
+        and job.attempt_count > 0
+        and job.started_at is not None
+        and job.next_retry_at is None
+        and job.completed_at is None
+    )
+    return admitted or running or waiting_children
 
 
 def _validate_persisted_batch(
@@ -387,7 +433,7 @@ def _validate_persisted_batch(
             raise DelegationAdmissionError("Persisted delegation batch has missing or cross-owner child records.")
 
         child_checkpoint = None
-        if child_execution.status == "running":
+        if child_execution.status in {"running", "waiting_children"}:
             checkpoint_rows = list(db.scalars(
                 select(AgentExecutionCheckpoint)
                 .where(AgentExecutionCheckpoint.execution_id == child_execution.id)
@@ -479,6 +525,23 @@ def _validate_persisted_batch(
             )
         ):
             raise DelegationAdmissionError("Persisted delegation child identity or provenance is inconsistent.")
+
+        if child_execution.status == "waiting_children":
+            if child_checkpoint is None:
+                raise DelegationAdmissionError("Yielded nested child has no current checkpoint.")
+            nested_request = db.get(AgentDelegationRequest, child_checkpoint.delegation_request_id)
+            if (
+                nested_request is None
+                or nested_request.id == request.id
+                or nested_request.owner_id != child_execution.owner_id
+                or nested_request.parent_execution_id != child_execution.id
+                or nested_request.parent_task_id != child_task.id
+                or nested_request.parent_job_id != child_job.id
+                or nested_request.parent_checkpoint_version + 1 != child_checkpoint.version
+                or nested_request.status != "admitted"
+            ):
+                raise DelegationAdmissionError("Yielded nested child request identity is inconsistent.")
+            _validate_persisted_batch(db, nested_request, registry=registry)
 
         # The request digest's canonical payload is precisely this ordered tuple.
         canonical_children.append(ChildAdmission(edge.child_agent_id, edge.definition_version, child_task.objective))
@@ -640,6 +703,18 @@ def admit_children(
                     expected_parent_job_id=parent_fence.job_id,
                     expected_parent_step_id=parent_step_id,
                     expected_checkpoint_version=expected_checkpoint_version,
+                )
+                replay_parent = db.scalar(select(AgentExecution).where(
+                    AgentExecution.id == prior.parent_execution_id,
+                    AgentExecution.owner_id == prior.owner_id,
+                ))
+                if replay_parent is None:
+                    raise DelegationAdmissionError("Persisted replay parent identity is unavailable.")
+                _assert_persisted_parent_lineage(
+                    db,
+                    replay_parent,
+                    root_id=replay_parent.root_execution_id or replay_parent.id,
+                    registry=registry,
                 )
                 return AdmissionResult(
                     prior.id,
