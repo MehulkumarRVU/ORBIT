@@ -179,7 +179,10 @@ class AgentExecution(Base):
     ownership_generation: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     error_classification: Mapped[str] = mapped_column(String(60), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # SQLite removes timezone metadata from ordinary DateTime columns. Parent
+    # resumption compares this persisted value to an aware UTC deadline, so keep
+    # its existing UTC wall-clock representation but restore UTC on reads.
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -306,6 +309,76 @@ class AgentDelegation(Base):
     context_grant_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="admitted")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+
+
+class AgentParentResume(Base):
+    """Durable, idempotent intent/outcome for resuming one yielded parent batch."""
+
+    __tablename__ = "agent_parent_resumes"
+    __table_args__ = (
+        UniqueConstraint("request_id", name="uq_agent_parent_resume_request"),
+        UniqueConstraint(
+            "parent_execution_id", "yield_checkpoint_version",
+            name="uq_agent_parent_resume_checkpoint",
+        ),
+        Index("ix_agent_parent_resumes_state_updated", "state", "updated_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    request_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_delegation_requests.id", ondelete="RESTRICT"), index=True
+    )
+    parent_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), index=True
+    )
+    parent_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    parent_job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("background_jobs.id", ondelete="RESTRICT"), index=True
+    )
+    yield_checkpoint_version: Mapped[int] = mapped_column(Integer)
+    result_manifest_json: Mapped[str] = mapped_column(Text)
+    result_digest: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    worker_generation: Mapped[int] = mapped_column(Integer, default=0)
+    resume_checkpoint_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_classification: Mapped[str] = mapped_column(String(60), default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow, onupdate=_utcnow)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class AgentDelegationJobClaim(Base):
+    """Fenced reservation for an admitted child job; it does not execute the job."""
+
+    __tablename__ = "agent_delegation_job_claims"
+
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("background_jobs.id", ondelete="RESTRICT"), primary_key=True
+    )
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    request_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_delegation_requests.id", ondelete="RESTRICT"), index=True
+    )
+    delegation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_delegations.id", ondelete="RESTRICT"), index=True
+    )
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), index=True
+    )
+    claim_token: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    claim_generation: Mapped[int] = mapped_column(Integer)
+    lease_expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    authorized_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    authorized_claim_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    authorized_claim_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow, onupdate=_utcnow)
 
 
 class BackgroundJob(Base):

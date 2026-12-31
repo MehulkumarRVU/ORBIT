@@ -6,7 +6,7 @@ import json
 import logging
 import random
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
@@ -16,12 +16,26 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agents.orchestrator import AgentOrchestrator
+from app.agents.parent_resumption import (
+    ParentResumeAuthorization,
+    authorize_claimed_parent_resume,
+    reconcile_parent_resumptions,
+)
+from app.agents.registry import AgentRegistry, get_agent_registry
 from app.intelligence.router import get_router
+from app.jobs.delegated_claims import (
+    DelegatedChildExecutionAuthorization,
+    DelegatedChildWorkerClaim,
+    claim_authorized_child_for_worker,
+)
 from app.jobs.fencing import JobLeaseFence
 from app.jobs.service import _event, utcnow
+from app.core.config import get_settings
 from app.models.entities import (
+    AgentDelegation,
     AgentExecution,
     AgentExecutionCheckpoint,
+    AgentParentResume,
     AgentTask,
     BackgroundJob,
     BackgroundJobEvent,
@@ -98,6 +112,7 @@ class JobWorker:
         recovery_batch_size: int = 100,
         execution_timeout_seconds: int = 900,
         handlers: dict[str, Handler] | None = None,
+        agent_registry: AgentRegistry | None = None,
         jitter: Callable[[float], float] | None = None,
     ) -> None:
         self.session_factory = session_factory
@@ -112,6 +127,7 @@ class JobWorker:
         self._next_recovery_at = monotonic()
         self._recovery_retry_delay = max(1.0, self.poll_seconds)
         self.handlers = handlers or {"agent_task_execution": _execute_agent_task}
+        self.agent_registry = agent_registry or get_agent_registry()
         self.jitter = jitter or (lambda maximum: random.uniform(0.0, maximum))
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -260,7 +276,72 @@ class JobWorker:
                         agent_task: AgentTask | None = None
                         agent_execution: AgentExecution | None = None
                         agent_checkpoint: AgentExecutionCheckpoint | None = None
+                        if job_type == DELEGATED_CHILD_JOB_TYPE:
+                            agent_task = db.scalar(select(AgentTask).where(
+                                AgentTask.id == resource_key,
+                                AgentTask.owner_id == owner_id,
+                            ))
+                            if agent_task is not None and agent_task.last_execution_id:
+                                agent_execution = db.scalar(select(AgentExecution).where(
+                                    AgentExecution.id == agent_task.last_execution_id,
+                                    AgentExecution.owner_id == owner_id,
+                                    AgentExecution.task_id == resource_key,
+                                    AgentExecution.job_id == job_id,
+                                ))
+                                if agent_execution is not None:
+                                    agent_checkpoint = db.scalar(
+                                        select(AgentExecutionCheckpoint)
+                                        .where(
+                                            AgentExecutionCheckpoint.execution_id == agent_execution.id,
+                                            AgentExecutionCheckpoint.owner_id == owner_id,
+                                            AgentExecutionCheckpoint.job_id == job_id,
+                                            AgentExecutionCheckpoint.task_id == resource_key,
+                                        )
+                                        .order_by(AgentExecutionCheckpoint.version.desc())
+                                    )
+                            completed_child = bool(
+                                agent_task is not None
+                                and agent_execution is not None
+                                and agent_task.status == "completed"
+                                and agent_execution.status == "succeeded"
+                                and agent_execution.ownership_generation == generation
+                                and agent_execution.checkpoint_version > 0
+                                and agent_checkpoint is not None
+                                and agent_checkpoint.phase == "terminal"
+                                and agent_checkpoint.version == agent_execution.checkpoint_version
+                                and agent_checkpoint.owner_id == owner_id
+                                and agent_checkpoint.task_id == resource_key
+                                and agent_checkpoint.job_id == job_id
+                                and agent_checkpoint.execution_id == agent_execution.id
+                                and agent_checkpoint.ownership_generation == generation
+                                and agent_checkpoint.reservation_generation == agent_task.execution_generation
+                                and agent_checkpoint.task_steps_sha256
+                                == hashlib.sha256((agent_task.steps_json or "[]").encode("utf-8")).hexdigest()
+                                and agent_task.execution_token is None
+                                and agent_task.execution_lease_expires_at is None
+                            )
+                            if completed_child:
+                                target = "succeeded"
+                                classification = "recovered_completed_delegated_execution"
+                                summary = "Delegated child completion was durably checkpointed before worker interruption."
+                            else:
+                                target = "cancelled" if cancelled else "failed"
+                                classification = (
+                                    "cancelled_after_lease_expiry" if cancelled else
+                                    "delegated_execution_uncertain" if agent_checkpoint is not None
+                                    and agent_checkpoint.phase == "dispatching" else
+                                    "delegated_execution_interrupted"
+                                )
+                                summary = (
+                                    "Child execution stopped after lease expiry; an already-started side effect may have an uncertain outcome. "
+                                    "Automatic replay was disabled."
+                                )
                         if job_type == "agent_task_execution":
+                            parent_resume = db.scalar(select(AgentParentResume).where(
+                                AgentParentResume.parent_job_id == job_id,
+                                AgentParentResume.owner_id == owner_id,
+                                AgentParentResume.state.in_(("running", "succeeded", "failed", "cancelled")),
+                            ))
                             agent_task = db.scalar(
                                 select(AgentTask).where(
                                     AgentTask.id == resource_key,
@@ -293,6 +374,10 @@ class JobWorker:
                                 and agent_execution is not None
                                 and agent_task.status == "completed"
                                 and agent_execution.status == "succeeded"
+                                and (
+                                    parent_resume is None
+                                    or parent_resume.state == "succeeded"
+                                )
                             ):
                                 target = "succeeded"
                                 classification = "recovered_completed_execution"
@@ -335,10 +420,36 @@ class JobWorker:
                                         or expired_task_reservation
                                     )
                                 )
+                                resume_before_checkpoint = bool(
+                                    parent_resume is not None
+                                    and parent_resume.state == "running"
+                                    and parent_resume.worker_generation == generation
+                                    and parent_resume.resume_checkpoint_version is None
+                                    and agent_task is not None
+                                    and agent_execution is not None
+                                    and agent_execution.status == "waiting_children"
+                                    and agent_execution.checkpoint_version == parent_resume.yield_checkpoint_version
+                                    and agent_checkpoint is not None
+                                    and agent_checkpoint.phase == "waiting_child"
+                                    and agent_checkpoint.version == parent_resume.yield_checkpoint_version
+                                )
+                                resume_after_checkpoint = bool(
+                                    parent_resume is not None
+                                    and parent_resume.state == "running"
+                                    and parent_resume.worker_generation == generation
+                                    and parent_resume.resume_checkpoint_version is not None
+                                    and safe_checkpoint
+                                )
+                                if resume_before_checkpoint and agent_task is not None:
+                                    task_available = task_available or (
+                                        agent_task.status == "waiting_children"
+                                        and agent_task.execution_token is None
+                                    ) or expired_task_reservation
+                                parent_resume_safe = resume_before_checkpoint or resume_after_checkpoint
                                 can_resume = (
                                     not cancelled
                                     and task_available
-                                    and (no_execution_started or safe_checkpoint)
+                                    and (parent_resume_safe or no_execution_started or safe_checkpoint)
                                     and attempt_count < min(max_attempts, self.max_attempts)
                                 )
                                 if cancelled:
@@ -356,6 +467,8 @@ class JobWorker:
                                         else "lease_expired_unknown_outcome"
                                     )
                                     summary = "Execution continuity could not be proven safe; no automatic replay was allowed."
+                        if job_type == DELEGATED_CHILD_JOB_TYPE:
+                            safe_retry = False
                         delay = self._retry_delay(attempt_count) if safe_retry and not cancelled else None
                         result = db.execute(
                             update(BackgroundJob)
@@ -453,6 +566,93 @@ class JobWorker:
                                     )
                                     .values(status=target, error_classification=classification, completed_at=batch_now)
                                 )
+                            if parent_resume is not None and parent_resume.state == "running":
+                                if target == "retry_wait":
+                                    resume_changed = db.execute(update(AgentParentResume).where(
+                                        AgentParentResume.id == parent_resume.id,
+                                        AgentParentResume.state == "running",
+                                        AgentParentResume.worker_generation == generation,
+                                    ).values(
+                                        state="queued",
+                                        worker_generation=0,
+                                        updated_at=batch_now,
+                                        error_classification=classification,
+                                    ))
+                                    if resume_changed.rowcount != 1:
+                                        db.rollback()
+                                        raise SQLAlchemyError("Parent resume recovery CAS failed while requeueing safe work.")
+                                elif target in {"failed", "cancelled"}:
+                                    self._finalize_parent_resume_recovery(
+                                        db,
+                                        parent_resume,
+                                        owner_id=owner_id,
+                                        job_id=job_id,
+                                        generation=generation,
+                                        task=agent_task,
+                                        execution=agent_execution,
+                                        status=target,
+                                        classification=classification,
+                                        now=batch_now,
+                                    )
+                        elif job_type == DELEGATED_CHILD_JOB_TYPE:
+                            if agent_task is not None and target in {"failed", "cancelled"}:
+                                if (
+                                    agent_task.execution_token is None
+                                    and agent_task.status in {"planned", "awaiting_approval"}
+                                ):
+                                    db.execute(update(AgentTask).where(
+                                        AgentTask.id == resource_key,
+                                        AgentTask.owner_id == owner_id,
+                                        AgentTask.last_execution_id == (agent_execution.id if agent_execution else None),
+                                        AgentTask.status == agent_task.status,
+                                        AgentTask.execution_token.is_(None),
+                                    ).values(
+                                        status=target,
+                                        requires_approval=False,
+                                        result_summary=summary,
+                                        updated_at=batch_now,
+                                    ))
+                                elif (
+                                    agent_task.status == "running"
+                                    and agent_task.execution_token is not None
+                                    and agent_task.execution_lease_expires_at is not None
+                                    and agent_task.execution_lease_expires_at <= batch_now
+                                ):
+                                    task_changed = db.execute(update(AgentTask).where(
+                                        AgentTask.id == resource_key,
+                                        AgentTask.owner_id == owner_id,
+                                        AgentTask.last_execution_id == (agent_execution.id if agent_execution else None),
+                                        AgentTask.status == "running",
+                                        AgentTask.execution_owner_id == agent_task.execution_owner_id,
+                                        AgentTask.execution_token == agent_task.execution_token,
+                                        AgentTask.execution_generation == agent_task.execution_generation,
+                                        AgentTask.execution_lease_expires_at == agent_task.execution_lease_expires_at,
+                                        AgentTask.execution_lease_expires_at <= batch_now,
+                                    ).values(
+                                        status=target,
+                                        requires_approval=False,
+                                        execution_owner_id=None,
+                                        execution_token=None,
+                                        execution_lease_expires_at=None,
+                                        result_summary=summary,
+                                        updated_at=batch_now,
+                                    ))
+                                    if task_changed.rowcount != 1:
+                                        db.rollback()
+                                        raise SQLAlchemyError("Delegated task recovery CAS failed.")
+                            if agent_execution is not None and target in {"failed", "cancelled"}:
+                                db.execute(update(AgentExecution).where(
+                                    AgentExecution.id == agent_execution.id,
+                                    AgentExecution.owner_id == owner_id,
+                                    AgentExecution.task_id == resource_key,
+                                    AgentExecution.job_id == job_id,
+                                    AgentExecution.ownership_generation == agent_execution.ownership_generation,
+                                    AgentExecution.status.in_(("admitted", "running", "recovery_required")),
+                                ).values(
+                                    status=target,
+                                    error_classification=classification,
+                                    completed_at=batch_now,
+                                ))
                         db.add(BackgroundJobEvent(
                             job_id=job_id, owner_id=owner_id,
                             event_type=(
@@ -559,7 +759,24 @@ class JobWorker:
                 return reconciled
 
     async def process_once(self) -> bool:
+        await asyncio.to_thread(
+            reconcile_parent_resumptions,
+            self.session_factory,
+            registry=self.agent_registry,
+            max_pending=get_settings().job_max_pending,
+            execution_timeout_seconds=self.execution_timeout_seconds,
+        )
         claimed = await asyncio.to_thread(self._claim_one)
+        delegated_claim: DelegatedChildWorkerClaim | None = None
+        if claimed is None:
+            delegated_claim = await asyncio.to_thread(self._claim_authorized_child_one)
+            if delegated_claim is not None:
+                claimed = (
+                    delegated_claim.job_id,
+                    delegated_claim.worker_token,
+                    delegated_claim.job_generation,
+                    delegated_claim.owner_id,
+                )
         if claimed is None:
             self._healthy()
             return False
@@ -572,6 +789,20 @@ class JobWorker:
             generation=generation,
             lease_seconds=self.lease_seconds,
             timeout_seconds=self.execution_timeout_seconds,
+            delegated_claim=(
+                (delegated_claim.claim_token, delegated_claim.claim_generation)
+                if delegated_claim is not None else None
+            ),
+            delegated_identity=(
+                (
+                    delegated_claim.request_id,
+                    delegated_claim.delegation_id,
+                    delegated_claim.task_id,
+                    delegated_claim.execution_id,
+                )
+                if delegated_claim is not None else None
+            ),
+            delegated_authorization=(delegated_claim.authorization if delegated_claim is not None else None),
         )
         self._active_fence = fence
         heartbeat = asyncio.create_task(self._heartbeat(fence))
@@ -598,10 +829,20 @@ class JobWorker:
             self._healthy()
         return True
 
+    def _claim_authorized_child_one(self) -> DelegatedChildWorkerClaim | None:
+        token = f"{self.worker_id}:{uuid4()}"
+        return claim_authorized_child_for_worker(
+            self.session_factory,
+            registry=self.agent_registry,
+            worker_token=token,
+            lease_seconds=self.lease_seconds,
+        )
+
     def _claim_one(self) -> tuple[str, str, int, str] | None:
         now = utcnow()
         token = f"{self.worker_id}:{uuid4()}"
         with self.session_factory() as db:
+            db.execute(text("BEGIN IMMEDIATE"))
             candidate = (
                 select(BackgroundJob.id)
                 .where(
@@ -646,6 +887,26 @@ class JobWorker:
             if job is None:
                 db.rollback()
                 return None
+            resume = db.scalar(select(AgentParentResume).where(
+                AgentParentResume.parent_job_id == job.id,
+                AgentParentResume.owner_id == job.owner_id,
+                AgentParentResume.state == "queued",
+            ))
+            if resume is not None:
+                resume_changed = db.execute(update(AgentParentResume).where(
+                    AgentParentResume.id == resume.id,
+                    AgentParentResume.owner_id == job.owner_id,
+                    AgentParentResume.state == "queued",
+                    AgentParentResume.worker_generation == 0,
+                ).values(
+                    state="running",
+                    worker_generation=job.ownership_generation,
+                    updated_at=now,
+                ))
+                if resume_changed.rowcount != 1:
+                    db.rollback()
+                    return None
+                _event(db, job, "parent_resume_claimed", f"Claimed resume intent at generation {job.ownership_generation}.")
             _event(db, job, "claimed", f"Claimed generation {job.ownership_generation}.")
             result = (job.id, token, job.ownership_generation, job.owner_id)
             db.commit()
@@ -696,7 +957,47 @@ class JobWorker:
             max_attempts = job.max_attempts
 
         error: Exception | None = None
-        handler = self.handlers.get(job_type)
+        if job_type == DELEGATED_CHILD_JOB_TYPE:
+            authorization = fence.delegated_authorization
+            if (
+                not isinstance(authorization, DelegatedChildExecutionAuthorization)
+                or fence.delegated_claim != (authorization.claim_token, authorization.claim_generation)
+                or fence.delegated_identity != (
+                    authorization.request_id,
+                    authorization.delegation_id,
+                    authorization.task_id,
+                    authorization.execution_id,
+                )
+            ):
+                handler = None
+            else:
+                handler = lambda payload, factory, current_fence: self._execute_delegated_child_task(
+                    payload, factory, current_fence, authorization,
+                )
+        else:
+            parent_resume = None
+            if job_type == "agent_task_execution":
+                with self.session_factory() as db:
+                    parent_resume = db.scalar(select(AgentParentResume).where(
+                        AgentParentResume.parent_job_id == job_id,
+                        AgentParentResume.owner_id == owner_id,
+                        AgentParentResume.state == "running",
+                        AgentParentResume.worker_generation == generation,
+                    ))
+            if parent_resume is not None:
+                resume_authorization = authorize_claimed_parent_resume(
+                    self.session_factory,
+                    job_id=job_id,
+                    owner_id=owner_id,
+                    worker_token=token,
+                    job_generation=generation,
+                    registry=self.agent_registry,
+                )
+                handler = lambda payload, factory, current_fence: self._execute_parent_resume_task(
+                    payload, factory, current_fence, resume_authorization,
+                )
+            else:
+                handler = self.handlers.get(job_type)
         if handler is None:
             error = JobExecutionError("unsupported_job_type", "This job type is not supported.")
         else:
@@ -720,6 +1021,7 @@ class JobWorker:
                 # the running claim for expiry recovery; never convert uncertainty
                 # into a stale worker's terminal write.
                 return
+
             now = utcnow()
             with self.session_factory() as db:
                 cancelled = db.execute(
@@ -735,6 +1037,15 @@ class JobWorker:
                             error_classification="cancelled", error_summary="Cancellation reached a cooperative boundary.")
                 )
                 if cancelled.rowcount == 1:
+                    if job_type == DELEGATED_CHILD_JOB_TYPE:
+                        self._finalize_delegated_records(
+                            db, fence, "cancelled", "cancelled", "Cancellation reached a cooperative boundary.", now,
+                        )
+                    elif job_type == "agent_task_execution":
+                        self._settle_parent_resume_for_job(
+                            db, job_id=job_id, owner_id=owner_id, generation=generation,
+                            status="cancelled", classification="cancelled", now=now,
+                        )
                     db.add(BackgroundJobEvent(job_id=job_id, owner_id=owner_id, event_type="cancelled", detail="Cancellation reached a cooperative boundary."))
                     db.commit()
                     return
@@ -756,6 +1067,16 @@ class JobWorker:
                         )
                     )
                     if shutdown_cancel.rowcount == 1:
+                        if job_type == DELEGATED_CHILD_JOB_TYPE:
+                            self._finalize_delegated_records(
+                                db, fence, "cancelled", "cancelled_by_shutdown",
+                                "Worker shutdown reached a cooperative boundary.", now,
+                            )
+                        elif job_type == "agent_task_execution":
+                            self._settle_parent_resume_for_job(
+                                db, job_id=job_id, owner_id=owner_id, generation=generation,
+                                status="cancelled", classification="worker_shutdown", now=now,
+                            )
                         db.add(BackgroundJobEvent(
                             job_id=job_id, owner_id=owner_id, event_type="cancelled_by_shutdown",
                             detail="Worker shutdown reached a cooperative boundary.",
@@ -789,6 +1110,15 @@ class JobWorker:
                     )
                 )
                 if changed.rowcount == 1:
+                    if job_type == DELEGATED_CHILD_JOB_TYPE:
+                        self._finalize_delegated_records(
+                            db, fence, "failed", timeout_classification, timeout_summary, now,
+                        )
+                    elif job_type == "agent_task_execution":
+                        self._settle_parent_resume_for_job(
+                            db, job_id=job_id, owner_id=owner_id, generation=generation,
+                            status="failed", classification=timeout_classification, now=now,
+                        )
                     db.add(
                         BackgroundJobEvent(
                             job_id=job_id,
@@ -858,6 +1188,15 @@ class JobWorker:
                 )
             )
             if result.rowcount == 1:
+                if job_type == DELEGATED_CHILD_JOB_TYPE and target in {"failed", "cancelled"}:
+                    self._finalize_delegated_records(
+                        db, fence, target, classification, summary, now,
+                    )
+                elif job_type == "agent_task_execution":
+                    self._settle_parent_resume_for_job(
+                        db, job_id=job_id, owner_id=owner_id, generation=generation,
+                        status=target, classification=classification, now=now,
+                    )
                 db.add(
                     BackgroundJobEvent(
                         job_id=job_id,
@@ -871,6 +1210,291 @@ class JobWorker:
                 db.rollback()
                 self._finalize_cancel_if_requested(job_id, owner_id, token, generation)
                 fence.mark_lost("completion_fence_rejected")
+
+    def _finalize_delegated_records(
+        self,
+        db: Session,
+        fence: JobLeaseFence,
+        status: str,
+        classification: str,
+        summary: str,
+        now: datetime,
+    ) -> None:
+        identity = fence.delegated_identity
+        if identity is None or status not in {"failed", "cancelled"}:
+            return
+        _request_id, delegation_id, task_id, execution_id = identity
+        edge = db.get(AgentDelegation, delegation_id)
+        task = db.get(AgentTask, task_id)
+        execution = db.get(AgentExecution, execution_id)
+        if (
+            edge is None
+            or edge.owner_id != fence.owner_id
+            or edge.child_job_id != fence.job_id
+            or edge.child_task_id != task_id
+            or edge.child_execution_id != execution_id
+            or task is None
+            or task.owner_id != fence.owner_id
+            or task.last_execution_id != execution_id
+            or execution is None
+            or execution.owner_id != fence.owner_id
+            or execution.task_id != task_id
+            or execution.job_id != fence.job_id
+        ):
+            return
+        if task.status in {"planned", "awaiting_approval"} and task.execution_token is None:
+            db.execute(update(AgentTask).where(
+                AgentTask.id == task_id,
+                AgentTask.owner_id == fence.owner_id,
+                AgentTask.last_execution_id == execution_id,
+                AgentTask.status == task.status,
+                AgentTask.execution_token.is_(None),
+            ).values(
+                status=status,
+                requires_approval=False,
+                result_summary=summary,
+                updated_at=now,
+            ))
+        expected_execution_generations = (0, fence.generation)
+        db.execute(update(AgentExecution).where(
+            AgentExecution.id == execution_id,
+            AgentExecution.owner_id == fence.owner_id,
+            AgentExecution.task_id == task_id,
+            AgentExecution.job_id == fence.job_id,
+            AgentExecution.ownership_generation.in_(expected_execution_generations),
+            AgentExecution.status.in_(("admitted", "running", "recovery_required")),
+        ).values(
+            status=status,
+            error_classification=classification[:60],
+            completed_at=now,
+        ))
+
+    def _settle_parent_resume_for_job(
+        self,
+        db: Session,
+        *,
+        job_id: str,
+        owner_id: str,
+        generation: int,
+        status: str,
+        classification: str,
+        now: datetime,
+    ) -> None:
+        resume = db.scalar(select(AgentParentResume).where(
+            AgentParentResume.parent_job_id == job_id,
+            AgentParentResume.owner_id == owner_id,
+            AgentParentResume.state == "running",
+            AgentParentResume.worker_generation == generation,
+        ))
+        if resume is None:
+            return
+        if status == "retry_wait":
+            changed = db.execute(update(AgentParentResume).where(
+                AgentParentResume.id == resume.id,
+                AgentParentResume.state == "running",
+                AgentParentResume.worker_generation == generation,
+            ).values(
+                state="queued", worker_generation=0, error_classification=classification[:60], updated_at=now,
+            ))
+            if changed.rowcount != 1:
+                raise SQLAlchemyError("Parent resume intent could not return to its queued state.")
+            return
+        if status == "succeeded":
+            raise SQLAlchemyError("Parent job completed without a durable successful resume checkpoint.")
+        if status not in {"failed", "cancelled"}:
+            return
+        task = db.scalar(select(AgentTask).where(
+            AgentTask.id == resume.parent_task_id, AgentTask.owner_id == owner_id,
+        ))
+        execution = db.scalar(select(AgentExecution).where(
+            AgentExecution.id == resume.parent_execution_id, AgentExecution.owner_id == owner_id,
+        ))
+        if (
+            task is not None and execution is not None
+            and execution.status in {"waiting_children", "running", "recovery_required"}
+        ):
+            self._finalize_parent_resume_recovery(
+                db, resume, owner_id=owner_id, job_id=job_id, generation=generation,
+                task=task, execution=execution, status=status, classification=classification, now=now,
+            )
+            return
+        changed = db.execute(update(AgentParentResume).where(
+            AgentParentResume.id == resume.id,
+            AgentParentResume.state == "running",
+            AgentParentResume.worker_generation == generation,
+        ).values(
+            state=status,
+            error_classification=classification[:60],
+            updated_at=now,
+            completed_at=now,
+        ))
+        if changed.rowcount != 1:
+            raise SQLAlchemyError("Parent resume terminal outcome lost its compare-and-set.")
+
+    def _finalize_parent_resume_recovery(
+        self,
+        db: Session,
+        resume: AgentParentResume,
+        *,
+        owner_id: str,
+        job_id: str,
+        generation: int,
+        task: AgentTask | None,
+        execution: AgentExecution | None,
+        status: str,
+        classification: str,
+        now: datetime,
+    ) -> None:
+        if status not in {"failed", "cancelled"}:
+            raise ValueError("Parent resume recovery only terminalizes failed or cancelled work.")
+        if task is not None and execution is not None:
+            checkpoint_version = execution.checkpoint_version + 1
+            changed = db.execute(update(AgentExecution).where(
+                AgentExecution.id == execution.id,
+                AgentExecution.owner_id == owner_id,
+                AgentExecution.task_id == task.id,
+                AgentExecution.job_id == job_id,
+                AgentExecution.checkpoint_version == execution.checkpoint_version,
+                AgentExecution.status.in_(("waiting_children", "running", "recovery_required")),
+            ).values(
+                status=status,
+                ownership_generation=generation,
+                checkpoint_version=checkpoint_version,
+                error_classification=classification[:60],
+                completed_at=now,
+            ))
+            if changed.rowcount != 1:
+                raise SQLAlchemyError("Parent execution recovery CAS failed.")
+            task_changed = db.execute(update(AgentTask).where(
+                AgentTask.id == task.id,
+                AgentTask.owner_id == owner_id,
+                AgentTask.last_execution_id == execution.id,
+                AgentTask.status == task.status,
+                AgentTask.execution_generation == task.execution_generation,
+                AgentTask.execution_token == task.execution_token if task.execution_token is not None
+                else AgentTask.execution_token.is_(None),
+            ).values(
+                status=status,
+                requires_approval=False,
+                execution_owner_id=None,
+                execution_token=None,
+                execution_lease_expires_at=None,
+                result_summary="Parent resumption stopped after lease recovery; no child result was treated as successful.",
+                updated_at=now,
+            ))
+            if task_changed.rowcount != 1:
+                raise SQLAlchemyError("Parent task recovery CAS failed.")
+            db.add(AgentExecutionCheckpoint(
+                owner_id=owner_id,
+                job_id=job_id,
+                task_id=task.id,
+                execution_id=execution.id,
+                version=checkpoint_version,
+                ownership_generation=generation,
+                reservation_generation=task.execution_generation,
+                phase="terminal",
+                next_step_index=0,
+                active_step_id=None,
+                task_steps_sha256=hashlib.sha256((task.steps_json or "[]").encode("utf-8")).hexdigest(),
+                delegation_request_id=resume.request_id,
+                created_at=now,
+            ))
+        resume_changed = db.execute(update(AgentParentResume).where(
+            AgentParentResume.id == resume.id,
+            AgentParentResume.owner_id == owner_id,
+            AgentParentResume.parent_job_id == job_id,
+            AgentParentResume.state == "running",
+            AgentParentResume.worker_generation == generation,
+        ).values(
+            state=status,
+            worker_generation=generation,
+            error_classification=classification[:60],
+            updated_at=now,
+            completed_at=now,
+        ))
+        if resume_changed.rowcount != 1:
+            raise SQLAlchemyError("Parent resume intent recovery CAS failed.")
+
+    def _execute_delegated_child_task(
+        self,
+        payload: dict[str, Any],
+        session_factory: sessionmaker[Session],
+        fence: JobLeaseFence,
+        authorization: DelegatedChildExecutionAuthorization,
+    ) -> None:
+        task_id = payload.get("task_id")
+        approval_ids = payload.get("approval_ids", [])
+        if (
+            set(payload) != {"task_id", "approval_ids"}
+            or task_id != authorization.task_id
+            or not isinstance(task_id, str)
+            or approval_ids != []
+        ):
+            raise JobExecutionError("invalid_payload", "Stored delegated child input failed validation.")
+        fence.assert_owned()
+        with session_factory() as db:
+            orchestrator = AgentOrchestrator(db, get_router(), registry=self.agent_registry)
+            try:
+                asyncio.run(orchestrator.plan_delegated_child(
+                    task_id,
+                    authorization=authorization,
+                    execution_fence=fence,
+                ))
+            except PermissionError as exc:
+                raise JobExecutionError("delegated_child_plan_denied", str(exc), retryable=False) from exc
+            task = orchestrator.execute(
+                task_id,
+                owner_id=authorization.owner_id,
+                execution_fence=fence,
+                delegated_authorization=authorization,
+            )
+            if task is None:
+                raise JobExecutionError("task_missing", "The delegated child task no longer exists.")
+            if task.status == "cancelled":
+                raise JobExecutionError(
+                    "cancelled_or_stopped",
+                    "Delegated child execution was blocked or cancelled by current security state.",
+                )
+            if task.status != "completed":
+                raise JobExecutionError(
+                    "delegated_child_failed",
+                    "Delegated child execution did not complete successfully.",
+                )
+
+    def _execute_parent_resume_task(
+        self,
+        payload: dict[str, Any],
+        session_factory: sessionmaker[Session],
+        fence: JobLeaseFence,
+        authorization: ParentResumeAuthorization,
+    ) -> None:
+        task_id = payload.get("task_id")
+        approval_ids = payload.get("approval_ids", [])
+        if (
+            set(payload) != {"task_id", "approval_ids"}
+            or task_id != authorization.parent_task_id
+            or not isinstance(task_id, str)
+            or not isinstance(approval_ids, list)
+            or len(approval_ids) > 6
+            or any(not isinstance(value, str) or len(value) != 36 for value in approval_ids)
+        ):
+            raise JobExecutionError("invalid_parent_resume_payload", "Persisted parent resume input failed validation.")
+        fence.assert_owned()
+        with session_factory() as db:
+            orchestrator = AgentOrchestrator(db, get_router(), registry=self.agent_registry)
+            task = orchestrator.execute(
+                task_id,
+                approval_ids=approval_ids,
+                owner_id=authorization.owner_id,
+                execution_fence=fence,
+                parent_resume_authorization=authorization,
+            )
+            if task is None:
+                raise JobExecutionError("parent_task_missing", "The yielded parent task is unavailable.")
+            if task.status == "cancelled":
+                raise JobExecutionError("cancelled_or_stopped", "Parent resume was cancelled or blocked by current security state.")
+            if task.status != "completed":
+                raise JobExecutionError("parent_resume_failed", "Parent execution did not complete successfully.")
 
     def _finalize_cancel_if_requested(self, job_id: str, owner_id: str, token: str, generation: int) -> None:
         now = utcnow()

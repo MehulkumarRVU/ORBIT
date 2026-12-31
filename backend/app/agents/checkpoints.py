@@ -11,7 +11,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.jobs.service import utcnow
-from app.models.entities import AgentExecution, AgentExecutionCheckpoint, AgentTask, BackgroundJob
+from app.models.entities import (
+    AgentDelegationJobClaim,
+    AgentExecution,
+    AgentExecutionCheckpoint,
+    AgentParentResume,
+    AgentTask,
+    BackgroundJob,
+)
 from app.tools.execution_fence import ExecutionFenceLost
 
 
@@ -65,6 +72,22 @@ def _assert_live_claim(db: Session, *, task_id: str, owner_id: str, reservation,
         or task.execution_lease_expires_at > job.lease_expires_at
     ):
         raise ExecutionFenceLost("Current job and task ownership could not be established for checkpointing.")
+    delegated_claim = getattr(fence, "delegated_claim", None)
+    if delegated_claim is not None:
+        claim_token, claim_generation = delegated_claim
+        claim = db.get(AgentDelegationJobClaim, fence.job_id)
+        if (
+            claim is None
+            or claim.owner_id != owner_id
+            or claim.claim_token != claim_token
+            or claim.claim_generation != claim_generation
+            or claim.authorized_at is None
+            or claim.authorized_at > now
+            or claim.authorized_claim_token != claim_token
+            or claim.authorized_claim_generation != claim_generation
+            or claim.lease_expires_at <= now
+        ):
+            raise ExecutionFenceLost("Delegated child claim authorization is no longer current.")
     return task
 
 
@@ -79,6 +102,7 @@ def start_or_resume_background_execution(
     registry_version: int,
     definition_fingerprint: str,
     privacy_ceiling: str,
+    allow_admitted_execution: bool = False,
 ) -> ExecutionCursor:
     """Create one logical execution or resume its latest safe checkpoint."""
     now = utcnow()
@@ -106,45 +130,63 @@ def start_or_resume_background_execution(
                         AgentExecution.job_id == fence.job_id,
                     )
                 )
+                admitted_child_start = bool(
+                    execution is not None
+                    and allow_admitted_execution
+                    and execution.status == "admitted"
+                    and execution.ownership_generation == 0
+                    and execution.checkpoint_version == 0
+                    and execution.started_at is None
+                    and execution.completed_at is None
+                )
                 if (
                     execution is None
                     or execution.agent_id != agent_id
                     or execution.registry_version != registry_version
                     or execution.definition_fingerprint != definition_fingerprint
                     or execution.privacy_ceiling != privacy_ceiling
-                    or execution.status not in {"recovery_required", "running"}
+                    or (execution.status not in {"recovery_required", "running"} and not admitted_child_start)
                 ):
                     raise ExecutionFenceLost("Persisted logical execution identity is missing or incompatible.")
                 if execution.status == "running" and execution.ownership_generation == fence.generation:
                     raise ExecutionFenceLost("This job generation already started the logical execution.")
-                checkpoint = db.scalar(
-                    select(AgentExecutionCheckpoint)
-                    .where(
+                if admitted_child_start:
+                    prior_checkpoint = db.scalar(select(AgentExecutionCheckpoint.id).where(
                         AgentExecutionCheckpoint.execution_id == execution.id,
-                        AgentExecutionCheckpoint.owner_id == owner_id,
-                        AgentExecutionCheckpoint.job_id == fence.job_id,
-                        AgentExecutionCheckpoint.task_id == task_id,
+                    ))
+                    if prior_checkpoint is not None:
+                        raise ExecutionFenceLost("An admitted child execution unexpectedly has prior checkpoints.")
+                    version = 0
+                    next_step_index = 0
+                else:
+                    checkpoint = db.scalar(
+                        select(AgentExecutionCheckpoint)
+                        .where(
+                            AgentExecutionCheckpoint.execution_id == execution.id,
+                            AgentExecutionCheckpoint.owner_id == owner_id,
+                            AgentExecutionCheckpoint.job_id == fence.job_id,
+                            AgentExecutionCheckpoint.task_id == task_id,
+                        )
+                        .order_by(AgentExecutionCheckpoint.version.desc())
                     )
-                    .order_by(AgentExecutionCheckpoint.version.desc())
-                )
-                if (
-                    checkpoint is None
-                    or checkpoint.version != execution.checkpoint_version
-                    or checkpoint.phase == "dispatching"
-                    or checkpoint.ownership_generation > fence.generation
-                    or checkpoint.reservation_generation > reservation.generation
-                    or checkpoint.task_steps_sha256 != _steps_digest(task.steps_json or "[]")
-                    or checkpoint.next_step_index < 0
-                ):
-                    raise ExecutionFenceLost("Latest execution checkpoint is missing, stale, or has uncertain side effects.")
-                version = checkpoint.version
-                next_step_index = checkpoint.next_step_index
-                try:
-                    persisted_steps = json.loads(task.steps_json or "[]")
-                except (TypeError, ValueError) as exc:
-                    raise ExecutionFenceLost("Persisted task checkpoint payload is malformed.") from exc
-                if not isinstance(persisted_steps, list) or next_step_index > len(persisted_steps):
-                    raise ExecutionFenceLost("Persisted task checkpoint cursor is outside the task step list.")
+                    if (
+                        checkpoint is None
+                        or checkpoint.version != execution.checkpoint_version
+                        or checkpoint.phase == "dispatching"
+                        or checkpoint.ownership_generation > fence.generation
+                        or checkpoint.reservation_generation > reservation.generation
+                        or checkpoint.task_steps_sha256 != _steps_digest(task.steps_json or "[]")
+                        or checkpoint.next_step_index < 0
+                    ):
+                        raise ExecutionFenceLost("Latest execution checkpoint is missing, stale, or has uncertain side effects.")
+                    version = checkpoint.version
+                    next_step_index = checkpoint.next_step_index
+                    try:
+                        persisted_steps = json.loads(task.steps_json or "[]")
+                    except (TypeError, ValueError) as exc:
+                        raise ExecutionFenceLost("Persisted task checkpoint payload is malformed.") from exc
+                    if not isinstance(persisted_steps, list) or next_step_index > len(persisted_steps):
+                        raise ExecutionFenceLost("Persisted task checkpoint cursor is outside the task step list.")
             else:
                 if task.status != "running":
                     raise ExecutionFenceLost("AgentTask is not reserved for this execution.")
@@ -174,6 +216,7 @@ def start_or_resume_background_execution(
 
             execution.status = "running"
             execution.ownership_generation = fence.generation
+            execution.started_at = execution.started_at or now
             execution.error_classification = ""
             execution.completed_at = None
             new_version = version + 1
@@ -221,6 +264,7 @@ def append_background_checkpoint(
     result_summary: str | None = None,
     execution_status: str | None = None,
     error_classification: str = "",
+    parent_resume_id: str | None = None,
 ) -> ExecutionCursor:
     """Append one checkpoint under a single current-claim CAS transaction."""
     if phase not in {"ready", "attempt_started", "dispatching", "step_completed", "terminal"}:
@@ -299,6 +343,22 @@ def append_background_checkpoint(
                     created_at=now,
                 )
             )
+            if parent_resume_id is not None and execution_status in {"succeeded", "failed", "cancelled"}:
+                resume_state = (
+                    "succeeded" if execution_status == "succeeded"
+                    else ("cancelled" if execution_status == "cancelled" else "failed")
+                )
+                resume_changed = db.execute(update(AgentParentResume).where(
+                    AgentParentResume.id == parent_resume_id,
+                    AgentParentResume.owner_id == owner_id,
+                    AgentParentResume.parent_job_id == fence.job_id,
+                    AgentParentResume.state == "running",
+                    AgentParentResume.worker_generation == fence.generation,
+                    AgentParentResume.resume_checkpoint_version.is_not(None),
+                ).values(state=resume_state, updated_at=now, completed_at=now,
+                         error_classification=error_classification[:60]))
+                if resume_changed.rowcount != 1:
+                    raise ExecutionFenceLost("Parent resume intent changed before terminal checkpoint commit.")
             db.commit()
             return ExecutionCursor(execution_id, next_version, next_step_index, phase)
         except SQLAlchemyError as exc:
@@ -320,6 +380,7 @@ def fail_background_execution(
     fence,
     classification: str,
     status: str = "failed",
+    parent_resume_id: str | None = None,
 ) -> bool:
     """Record a safe terminal classification only while this generation owns the task."""
     if fence.lost.is_set():
@@ -365,6 +426,22 @@ def fail_background_execution(
                 )
                 .values(status=status, error_classification=classification[:60], completed_at=now)
             )
+            if current.rowcount == 1 and parent_resume_id is not None:
+                resume_status = "cancelled" if status == "cancelled" else "failed"
+                resume_changed = db.execute(update(AgentParentResume).where(
+                    AgentParentResume.id == parent_resume_id,
+                    AgentParentResume.owner_id == owner_id,
+                    AgentParentResume.parent_job_id == fence.job_id,
+                    AgentParentResume.state == "running",
+                    AgentParentResume.worker_generation == fence.generation,
+                ).values(
+                    state=resume_status,
+                    error_classification=classification[:60],
+                    updated_at=now,
+                    completed_at=now,
+                ))
+                if resume_changed.rowcount != 1:
+                    raise ExecutionFenceLost("Parent resume intent changed before failure was persisted.")
             db.commit()
             return current.rowcount == 1
         except Exception:

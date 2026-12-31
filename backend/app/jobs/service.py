@@ -7,7 +7,7 @@ from typing import Any
 from uuid import uuid4
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,6 +16,7 @@ from app.models.entities import (
     AgentDelegation,
     AgentExecution,
     AgentTask,
+    AgentParentResume,
     BackgroundJob,
     BackgroundJobEvent,
 )
@@ -28,7 +29,7 @@ TRANSITIONS: dict[str, set[str]] = {
     "queued": {"running", "cancelled"},
     "running": {"retry_wait", "waiting_children", "succeeded", "failed", "cancelled"},
     "retry_wait": {"running", "failed", "cancelled"},
-    "waiting_children": {"cancelled", "failed"},
+    "waiting_children": {"queued", "cancelled", "failed"},
     "succeeded": set(),
     "failed": set(),
     "cancelled": set(),
@@ -256,6 +257,16 @@ class JobService:
                 ),
             )
             if job.state == "cancelled" and job.job_type == "agent_task_execution":
+                self.db.execute(update(AgentParentResume).where(
+                    AgentParentResume.parent_job_id == job.id,
+                    AgentParentResume.owner_id == owner_id,
+                    AgentParentResume.state.in_(("queued", "running")),
+                ).values(
+                    state="cancelled",
+                    error_classification="owner_cancelled",
+                    updated_at=now,
+                    completed_at=now,
+                ))
                 parent_task = self.db.scalar(
                     select(AgentTask).where(
                         AgentTask.id == job.resource_key,
@@ -313,6 +324,40 @@ class JobService:
                             child_execution.error_classification = "parent_cancelled"
                             child_execution.completed_at = now
                         edge.status = "cancelled"
+            elif job.state == "cancelled" and job.job_type == "delegated_agent_task_execution":
+                # A queued child cancellation must terminalize its admitted task
+                # and execution in the same transaction as the job. This leaves
+                # the parent reconciler a coherent cancelled child outcome.
+                edge = self.db.scalar(select(AgentDelegation).where(
+                    AgentDelegation.owner_id == owner_id,
+                    AgentDelegation.child_job_id == job.id,
+                    AgentDelegation.status == "admitted",
+                ))
+                if edge is not None:
+                    child_task = self.db.scalar(select(AgentTask).where(
+                        AgentTask.id == edge.child_task_id,
+                        AgentTask.owner_id == owner_id,
+                        AgentTask.last_execution_id == edge.child_execution_id,
+                        AgentTask.status.in_(("planned", "awaiting_approval")),
+                        AgentTask.execution_token.is_(None),
+                    ))
+                    child_execution = self.db.scalar(select(AgentExecution).where(
+                        AgentExecution.id == edge.child_execution_id,
+                        AgentExecution.owner_id == owner_id,
+                        AgentExecution.task_id == edge.child_task_id,
+                        AgentExecution.job_id == job.id,
+                        AgentExecution.status == "admitted",
+                        AgentExecution.ownership_generation == 0,
+                        AgentExecution.checkpoint_version == 0,
+                    ))
+                    if child_task is not None and child_execution is not None:
+                        child_task.status = "cancelled"
+                        child_task.requires_approval = False
+                        child_task.result_summary = "Delegated child was cancelled before execution."
+                        child_task.updated_at = now
+                        child_execution.status = "cancelled"
+                        child_execution.error_classification = "owner_cancelled"
+                        child_execution.completed_at = now
         elif job.state == "running":
             if job.cancellation_requested_at is None:
                 job.cancellation_requested_at = now

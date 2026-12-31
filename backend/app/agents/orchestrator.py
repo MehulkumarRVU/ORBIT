@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, text, update
 from sqlalchemy.orm import Session
 
 from app.intelligence.router import IntelligenceRouter
@@ -18,19 +18,41 @@ from app.agents.checkpoints import (
     has_safe_resume_checkpoint,
     start_or_resume_background_execution,
 )
-from app.agents.task_reservation import release_agent_task, reserve_agent_task
+from app.jobs.delegated_claims import (
+    DelegatedChildExecutionAuthorization,
+    validate_running_delegated_child,
+)
+from app.agents.parent_resumption import (
+    ParentResumeAuthorization,
+    start_parent_resume_checkpoint,
+    validate_running_parent_resume,
+)
+from app.agents.task_reservation import (
+    release_agent_task,
+    reserve_agent_task,
+    reserve_delegated_child_task,
+    reserve_parent_resume_task,
+)
 from app.agents.guards import is_delegated_child_task
 from app.agents.registry import (
     KNOWN_CAPABILITIES,
     AgentDefinition,
     AgentExecutionContext,
     AgentRegistry,
+    EffectiveAgentPermissions,
     PrivacyCeiling,
     get_agent_registry,
     intersect_agent_permissions,
     pin_definition_version,
 )
-from app.models.entities import AgentExecution, AgentTask
+from app.models.entities import (
+    AgentDelegation,
+    AgentDelegationJobClaim,
+    AgentExecution,
+    AgentParentResume,
+    AgentTask,
+    BackgroundJob,
+)
 from app.security.authority import SecurityAuthority
 from app.tools.execution_fence import ExecutionCancelled
 from app.tools.registry import ToolRegistry
@@ -281,6 +303,193 @@ class AgentOrchestrator:
         self.db.refresh(task)
         return task
 
+    async def plan_delegated_child(
+        self,
+        task_id: str,
+        *,
+        authorization: DelegatedChildExecutionAuthorization,
+        execution_fence: Callable[[], None],
+    ) -> AgentTask:
+        """Prepare one admitted child task under its persisted permission ceiling."""
+        task = self.get_task(task_id, owner_id=authorization.owner_id)
+        if (
+            task is None
+            or task.id != authorization.task_id
+            or task.last_execution_id != authorization.execution_id
+            or task.status != "planned"
+        ):
+            raise PermissionError("Delegated child task is no longer eligible for planning.")
+        edge = self.db.get(AgentDelegation, authorization.delegation_id)
+        execution = self.db.get(AgentExecution, authorization.execution_id)
+        claim = self.db.get(AgentDelegationJobClaim, authorization.job_id)
+        if (
+            edge is None
+            or execution is None
+            or claim is None
+            or edge.owner_id != authorization.owner_id
+            or edge.child_task_id != task.id
+            or edge.child_job_id != authorization.job_id
+            or edge.child_execution_id != execution.id
+            or execution.task_id != task.id
+            or execution.job_id != authorization.job_id
+            or execution.parent_execution_id != edge.parent_execution_id
+            or execution.status != "admitted"
+            or claim.owner_id != authorization.owner_id
+            or claim.claim_token != authorization.claim_token
+            or claim.claim_generation != authorization.claim_generation
+            or claim.authorized_at != authorization.authorized_at
+            or claim.authorized_claim_token != authorization.claim_token
+            or claim.authorized_claim_generation != authorization.claim_generation
+        ):
+            raise PermissionError("Delegated child authorization identity is inconsistent.")
+        definition = self.registry.resolve(task.agent_id, task.registry_version)
+        fingerprint = pin_definition_version(self.db, definition)
+        if fingerprint != task.definition_fingerprint or fingerprint != edge.definition_fingerprint:
+            raise PermissionError("Delegated child agent definition changed after admission.")
+        if (
+            authorization.privacy_ceiling != task.privacy_ceiling
+            or authorization.privacy_ceiling != edge.privacy_ceiling
+            or authorization.context_access != "none"
+            or edge.context_access != "none"
+            or edge.context_grant_id is not None
+        ):
+            raise PermissionError("Delegated child privacy or context scope is invalid.")
+        parent = self.db.get(AgentExecution, edge.parent_execution_id)
+        if parent is None or parent.owner_id != authorization.owner_id:
+            raise PermissionError("Delegated child parent execution is unavailable.")
+        parent_definition = self.registry.resolve(parent.agent_id, parent.registry_version)
+        parent_fingerprint = pin_definition_version(self.db, parent_definition)
+        if parent_fingerprint != parent.definition_fingerprint:
+            raise PermissionError("Delegated child parent definition changed after admission.")
+        expected = intersect_agent_permissions(
+            parent_definition.capabilities,
+            parent_definition.provider_preference,
+            definition,
+            parent.privacy_ceiling,
+        )
+        categories = frozenset(authorization.allowed_tool_categories)
+        if (
+            not categories <= expected.allowed_tool_categories
+            or authorization.provider_preference != edge.provider_preference
+            or authorization.privacy_ceiling != expected.privacy_ceiling
+            or authorization.allowed_tool_ids
+            or categories != frozenset(json.loads(edge.effective_tool_categories_json))
+            or json.loads(edge.effective_tool_ids_json) != []
+        ):
+            raise PermissionError("Delegated child permission scope exceeds its persisted ceiling.")
+        allowed_tool_names = [
+            tool.name for tool in self.tools.list_tools() if tool.category in categories
+        ]
+        if task.steps_json not in {"", "[]"}:
+            raise PermissionError("Delegated child task already contains an untrusted or stale plan.")
+
+        execution_fence()
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are ORBIT's delegated task planner. Return ONLY a JSON array of 1-4 steps. "
+                    f"Each step must use a tool from {allowed_tool_names} or null, with keys id, title, "
+                    "tool, arguments, requires_approval. Do not request context or delegate further."
+                ),
+            },
+            {"role": "user", "content": f"Objective: {task.objective}"},
+        ]
+        planning_decision = self.security.authorize(
+            "agent_runtime",
+            resource_summary=f"delegated_child_plan:{task.id}",
+            payload={"task_id": task.id},
+            allow_daily_policy=False,
+        )
+        if not planning_decision.allowed:
+            raise PermissionError("SecurityAuthority denied delegated child planning.")
+        routed = await self.router.generate_with_offline_fallback(
+            messages,
+            fallback_text="",
+            preference=authorization.provider_preference,
+            model=definition.preferred_model,
+            privacy_ceiling=authorization.privacy_ceiling,
+        )
+        execution_fence()
+        planning_decision = self.security.authorize(
+            "agent_runtime",
+            resource_summary=f"delegated_child_plan:{task.id}",
+            payload={"task_id": task.id},
+            allow_daily_policy=False,
+        )
+        if not planning_decision.allowed:
+            raise PermissionError("SecurityAuthority denied delegated child planning.")
+        planned = _extract_json_array(routed.result.text) if routed.result.text else None
+        if not planned:
+            planned = _heuristic_plan(task.objective)
+        sanitized: list[dict[str, Any]] = []
+        for index, step in enumerate(planned[:4], start=1):
+            tool = step.get("tool")
+            if tool not in allowed_tool_names:
+                tool = None
+            requires_approval = tool is not None and self.security.requires_approval(str(tool))
+            if requires_approval:
+                raise PermissionError("Delegated child plan requires an interactive approval not available in this phase.")
+            sanitized.append({
+                "id": index,
+                "title": str(step.get("title", f"Step {index}"))[:200],
+                "tool": tool,
+                "arguments": step.get("arguments") if isinstance(step.get("arguments"), dict) else {},
+                "requires_approval": False,
+                "status": "pending",
+                "output": None,
+            })
+        if not sanitized:
+            raise PermissionError("Delegated child planner produced no executable steps.")
+
+        execution_fence()
+        with execution_fence.session_factory() as db:
+            db.execute(text("BEGIN IMMEDIATE"))
+            now = datetime.now(timezone.utc)
+            live_job = db.scalar(select(BackgroundJob.id).where(
+                BackgroundJob.id == authorization.job_id,
+                BackgroundJob.owner_id == authorization.owner_id,
+                BackgroundJob.state == "running",
+                BackgroundJob.worker_token == execution_fence.worker_token,
+                BackgroundJob.ownership_generation == execution_fence.generation,
+                BackgroundJob.lease_expires_at > now,
+                BackgroundJob.cancellation_requested_at.is_(None),
+            ))
+            persisted_claim = db.get(AgentDelegationJobClaim, authorization.job_id)
+            if (
+                live_job is None
+                or
+                persisted_claim is None
+                or persisted_claim.owner_id != authorization.owner_id
+                or persisted_claim.claim_token != authorization.claim_token
+                or persisted_claim.claim_generation != authorization.claim_generation
+                or persisted_claim.authorized_at != authorization.authorized_at
+                or persisted_claim.lease_expires_at <= now
+            ):
+                db.rollback()
+                raise PermissionError("Delegated child claim expired before its plan was persisted.")
+            changed = db.execute(
+                update(AgentTask)
+                .where(
+                    AgentTask.id == task.id,
+                    AgentTask.owner_id == authorization.owner_id,
+                    AgentTask.status == "planned",
+                    AgentTask.last_execution_id == authorization.execution_id,
+                    AgentTask.definition_fingerprint == fingerprint,
+                    AgentTask.steps_json.in_(("", "[]")),
+                )
+                .values(steps_json=json.dumps(sanitized, ensure_ascii=False), updated_at=now)
+            )
+            if changed.rowcount != 1:
+                db.rollback()
+                raise PermissionError("Delegated child task changed while its plan was being persisted.")
+            db.commit()
+        self.db.expire(task)
+        refreshed = self.get_task(task_id, owner_id=authorization.owner_id)
+        if refreshed is None:
+            raise PermissionError("Delegated child task disappeared after planning.")
+        return refreshed
+
     def execute(
         self,
         task_id: str,
@@ -289,16 +498,44 @@ class AgentOrchestrator:
         approval_ids: list[str] | None = None,
         owner_id: str = "owner",
         execution_fence: Callable[[], None] | None = None,
+        delegated_authorization: DelegatedChildExecutionAuthorization | None = None,
+        parent_resume_authorization: ParentResumeAuthorization | None = None,
     ) -> AgentTask | None:
         _ = approved  # Caller-supplied boolean is never trusted for sensitive execution.
         task = self.get_task(task_id, owner_id=owner_id)
         if not task:
             return None
-        if is_delegated_child_task(self.db, task, owner_id=owner_id):
-            raise PermissionError("Admitted delegated child tasks cannot use ordinary AgentTask execution.")
+        is_delegated = is_delegated_child_task(self.db, task, owner_id=owner_id)
+        if delegated_authorization is not None and parent_resume_authorization is not None:
+            raise PermissionError("Child execution cannot authorize parent resumption.")
+        if is_delegated and delegated_authorization is None:
+            raise PermissionError("Admitted delegated child tasks require the dedicated authorized worker path.")
+        if not is_delegated and delegated_authorization is not None:
+            raise PermissionError("Delegated authorization cannot be applied to an ordinary AgentTask.")
+
+        pending_parent_resume = self.db.scalar(select(AgentParentResume).where(
+            AgentParentResume.owner_id == owner_id,
+            AgentParentResume.parent_task_id == task.id,
+            AgentParentResume.state.in_(("queued", "running")),
+        ))
+        if pending_parent_resume is not None:
+            if (
+                parent_resume_authorization is None
+                or parent_resume_authorization.resume_id != pending_parent_resume.id
+                or parent_resume_authorization.parent_task_id != task.id
+                or parent_resume_authorization.owner_id != owner_id
+                or execution_fence is None
+                or parent_resume_authorization.parent_job_id != getattr(execution_fence, "job_id", None)
+                or parent_resume_authorization.parent_execution_id != task.last_execution_id
+            ):
+                raise PermissionError("A yielded parent requires its exact worker-owned resume intent.")
+        elif parent_resume_authorization is not None:
+            raise PermissionError("Persisted parent resume intent is unavailable.")
 
         if task.status in {"cancelled", "completed", "failed"}:
             return task
+        if task.status == "waiting_children" and parent_resume_authorization is None:
+            raise PermissionError("A yielded parent cannot execute outside its persisted resume intent.")
 
         definition = self.registry.resolve(task.agent_id, task.registry_version)
         fingerprint = pin_definition_version(self.db, definition)
@@ -314,6 +551,58 @@ class AgentOrchestrator:
             definition,
             parent_privacy_ceiling=task.privacy_ceiling,
         )
+        delegated_edge: AgentDelegation | None = None
+        if delegated_authorization is not None:
+            delegated_edge = self.db.get(AgentDelegation, delegated_authorization.delegation_id)
+            delegated_claim = self.db.get(AgentDelegationJobClaim, delegated_authorization.job_id)
+            if (
+                execution_fence is None
+                or not hasattr(execution_fence, "delegated_claim")
+                or execution_fence.delegated_claim != (
+                    delegated_authorization.claim_token, delegated_authorization.claim_generation,
+                )
+                or delegated_authorization.owner_id != owner_id
+                or delegated_authorization.task_id != task.id
+                or delegated_authorization.job_id != getattr(execution_fence, "job_id", None)
+                or delegated_authorization.execution_id != task.last_execution_id
+                or delegated_edge is None
+                or delegated_claim is None
+                or delegated_edge.owner_id != owner_id
+                or delegated_edge.child_task_id != task.id
+                or delegated_edge.child_job_id != delegated_authorization.job_id
+                or delegated_edge.child_execution_id != delegated_authorization.execution_id
+                or delegated_claim.owner_id != owner_id
+                or delegated_claim.claim_token != delegated_authorization.claim_token
+                or delegated_claim.claim_generation != delegated_authorization.claim_generation
+                or delegated_claim.authorized_at != delegated_authorization.authorized_at
+                or delegated_claim.authorized_claim_token != delegated_authorization.claim_token
+                or delegated_claim.authorized_claim_generation != delegated_authorization.claim_generation
+                or delegated_claim.lease_expires_at <= datetime.now(timezone.utc)
+            ):
+                raise PermissionError("Persisted delegated child authorization is missing or stale.")
+            try:
+                allowed_categories = frozenset(json.loads(delegated_edge.effective_tool_categories_json))
+                tool_ids = json.loads(delegated_edge.effective_tool_ids_json)
+            except (TypeError, ValueError) as exc:
+                raise PermissionError("Delegated child permission scope is malformed.") from exc
+            if (
+                not isinstance(tool_ids, list)
+                or tool_ids
+                or allowed_categories != frozenset(delegated_authorization.allowed_tool_categories)
+                or not allowed_categories <= effective.allowed_tool_categories
+                or delegated_authorization.privacy_ceiling != task.privacy_ceiling
+                or delegated_edge.context_access != "none"
+                or delegated_edge.context_grant_id is not None
+            ):
+                raise PermissionError("Delegated child effective permissions exceed the persisted ceiling.")
+            effective = EffectiveAgentPermissions(
+                capabilities=frozenset(
+                    {"task.plan", *(f"tool.category.{category}" for category in allowed_categories)}
+                ),
+                allowed_tool_categories=allowed_categories,
+                provider_preference=delegated_authorization.provider_preference,
+                privacy_ceiling=delegated_authorization.privacy_ceiling,
+            )
 
         decision = self.security.authorize(
             "agent_runtime",
@@ -336,6 +625,8 @@ class AgentOrchestrator:
         ]
         supplied_approvals = approval_ids or ([approval_id] if approval_id else [])
         if sensitive_steps and len(supplied_approvals) != len(sensitive_steps):
+            if parent_resume_authorization is not None:
+                raise PermissionError("Parent resumption cannot silently wait for a new interactive approval.")
             if task.status == "running":
                 return task
             task.status = "awaiting_approval"
@@ -349,14 +640,61 @@ class AgentOrchestrator:
 
         reservation_lease_seconds = getattr(execution_fence, "lease_seconds", 120)
         if execution_fence is not None:
+            if parent_resume_authorization is not None:
+                validate_running_parent_resume(
+                    execution_fence.session_factory,
+                    authorization=parent_resume_authorization,
+                    worker_token=execution_fence.worker_token,
+                    job_generation=execution_fence.generation,
+                    registry=self.registry,
+                )
+                execution_fence.bind_parent_resume_validator(
+                    lambda: validate_running_parent_resume(
+                        execution_fence.session_factory,
+                        authorization=parent_resume_authorization,
+                        worker_token=execution_fence.worker_token,
+                        job_generation=execution_fence.generation,
+                        registry=self.registry,
+                    )
+                )
             execution_fence()
-        reservation = reserve_agent_task(
-            self.db,
-            task_id,
-            owner_id,
-            lease_seconds=reservation_lease_seconds,
-            lease_expires_at=getattr(execution_fence, "lease_expires_at", None),
-        )
+        if parent_resume_authorization is not None:
+            if execution_fence is None:
+                raise PermissionError("Parent resumption requires a fenced background worker.")
+            reservation = reserve_parent_resume_task(
+                execution_fence.session_factory,
+                resume_id=parent_resume_authorization.resume_id,
+                task_id=task_id,
+                owner_id=owner_id,
+                job_id=parent_resume_authorization.parent_job_id,
+                worker_token=execution_fence.worker_token,
+                job_generation=execution_fence.generation,
+                execution_id=parent_resume_authorization.parent_execution_id,
+                lease_seconds=reservation_lease_seconds,
+                lease_expires_at=execution_fence.lease_expires_at,
+            )
+        elif delegated_authorization is not None:
+            reservation = reserve_delegated_child_task(
+                execution_fence.session_factory,
+                task_id=task_id,
+                owner_id=owner_id,
+                job_id=delegated_authorization.job_id,
+                worker_token=execution_fence.worker_token,
+                job_generation=execution_fence.generation,
+                claim_token=delegated_authorization.claim_token,
+                claim_generation=delegated_authorization.claim_generation,
+                execution_id=delegated_authorization.execution_id,
+                lease_seconds=reservation_lease_seconds,
+                lease_expires_at=execution_fence.lease_expires_at,
+            )
+        else:
+            reservation = reserve_agent_task(
+                self.db,
+                task_id,
+                owner_id,
+                lease_seconds=reservation_lease_seconds,
+                lease_expires_at=getattr(execution_fence, "lease_expires_at", None),
+            )
         if reservation is None:
             current = self.get_task(task_id, owner_id=owner_id)
             if current is not None and current.status == "running":
@@ -374,18 +712,61 @@ class AgentOrchestrator:
         cursor: ExecutionCursor | None = None
         if background_execution:
             try:
-                cursor = start_or_resume_background_execution(
-                    execution_fence.session_factory,
-                    task_id=task_id,
-                    owner_id=owner_id,
-                    reservation=reservation,
-                    fence=execution_fence,
-                    agent_id=definition.agent_id,
-                    registry_version=definition.version,
-                    definition_fingerprint=fingerprint,
-                    privacy_ceiling=effective.privacy_ceiling,
-                )
+                if parent_resume_authorization is not None:
+                    with execution_fence.session_factory() as resume_db:
+                        resume_row = resume_db.get(AgentParentResume, parent_resume_authorization.resume_id)
+                        initial_parent_resume = (
+                            resume_row is not None and resume_row.resume_checkpoint_version is None
+                        )
+                    if initial_parent_resume:
+                        cursor = start_parent_resume_checkpoint(
+                            execution_fence.session_factory,
+                            resume_id=parent_resume_authorization.resume_id,
+                            task_id=task_id,
+                            owner_id=owner_id,
+                            reservation=reservation,
+                            fence=execution_fence,
+                            registry=self.registry,
+                        )
+                    else:
+                        cursor = start_or_resume_background_execution(
+                            execution_fence.session_factory,
+                            task_id=task_id,
+                            owner_id=owner_id,
+                            reservation=reservation,
+                            fence=execution_fence,
+                            agent_id=definition.agent_id,
+                            registry_version=definition.version,
+                            definition_fingerprint=fingerprint,
+                            privacy_ceiling=effective.privacy_ceiling,
+                        )
+                else:
+                    cursor = start_or_resume_background_execution(
+                        execution_fence.session_factory,
+                        task_id=task_id,
+                        owner_id=owner_id,
+                        reservation=reservation,
+                        fence=execution_fence,
+                        agent_id=definition.agent_id,
+                        registry_version=definition.version,
+                        definition_fingerprint=fingerprint,
+                        privacy_ceiling=effective.privacy_ceiling,
+                        allow_admitted_execution=delegated_authorization is not None,
+                    )
                 execution_id = cursor.execution_id
+                if delegated_authorization is not None:
+                    execution_fence.bind_delegated_lineage_validator(
+                        lambda: validate_running_delegated_child(
+                            execution_fence.session_factory,
+                            job_id=delegated_authorization.job_id,
+                            owner_id=owner_id,
+                            worker_token=execution_fence.worker_token,
+                            job_generation=execution_fence.generation,
+                            claim_token=delegated_authorization.claim_token,
+                            claim_generation=delegated_authorization.claim_generation,
+                            registry=self.registry,
+                        )
+                    )
                 self.db.expire(task)
                 task = self.get_task(task_id, owner_id=owner_id)
                 if task is None:
@@ -423,7 +804,7 @@ class AgentOrchestrator:
             agent_id=definition.agent_id,
             registry_version=definition.version,
             definition_fingerprint=fingerprint,
-            parent_execution_id=None,
+            parent_execution_id=(delegated_edge.parent_execution_id if delegated_edge is not None else None),
             task_id=task_id,
             execution_id=execution_id,
             allowed_tool_categories=effective.allowed_tool_categories,
@@ -465,6 +846,9 @@ class AgentOrchestrator:
                 result_summary=result_summary,
                 execution_status=execution_status,
                 error_classification=classification,
+                parent_resume_id=(
+                    parent_resume_authorization.resume_id if parent_resume_authorization is not None else None
+                ),
             )
             checkpoint_version = cursor.version
 
@@ -479,6 +863,10 @@ class AgentOrchestrator:
                     fence=execution_fence,
                     classification=classification or status,
                     status=status,
+                    parent_resume_id=(
+                        parent_resume_authorization.resume_id
+                        if parent_resume_authorization is not None else None
+                    ),
                 )
                 return
             self.db.rollback()
@@ -623,6 +1011,14 @@ class AgentOrchestrator:
             finish_execution("failed", type(exc).__name__)
             raise
         finally:
+            if parent_resume_authorization is not None and execution_fence is not None:
+                clear_resume_validator = getattr(execution_fence, "bind_parent_resume_validator", None)
+                if callable(clear_resume_validator):
+                    clear_resume_validator(None)
+            if delegated_authorization is not None and execution_fence is not None:
+                clear_validator = getattr(execution_fence, "bind_delegated_lineage_validator", None)
+                if callable(clear_validator):
+                    clear_validator(None)
             # The worker verifies the job lease again after this method returns.
             # Task ownership is valid only through the final task step and is
             # released below, so detach that callback before releasing the task.

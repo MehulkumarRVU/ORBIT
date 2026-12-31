@@ -160,9 +160,8 @@ def _valid_child_lifecycle(
         and job.completed_at is None
     )
     now = utcnow()
-    # M1 does not transition an edge to ``running``: child jobs are still
-    # undispatchable. A future child runner may move the child records into a
-    # coherent running state, while the admission edge remains admitted.
+    # Execution is still represented by the admission edge. Worker lifecycle is
+    # proven by the child job/task/execution records and their fenced checkpoint.
     running_checkpoint = False
     if checkpoint is not None:
         try:
@@ -271,7 +270,51 @@ def _valid_child_lifecycle(
         and job.next_retry_at is None
         and job.completed_at is None
     )
-    return admitted or running or waiting_children
+    terminal_statuses = {
+        ("completed", "succeeded", "succeeded"),
+        ("failed", "failed", "failed"),
+        ("cancelled", "cancelled", "cancelled"),
+    }
+    terminal = (
+        generation_pinned
+        and edge.status == "admitted"
+        and (task.status, execution.status, job.state) in terminal_statuses
+        and task.last_execution_id == execution.id
+        and task.execution_owner_id is None
+        and task.execution_token is None
+        and task.execution_lease_expires_at is None
+        and execution.completed_at is not None
+        and job.completed_at is not None
+        and job.worker_token is None
+        and job.lease_expires_at is None
+        and job.next_retry_at is None
+        and job.attempt_count > 0
+        and job.started_at is not None
+        and (
+            # A planner/security denial before execution start is terminal with
+            # no checkpoint and no external operation having been dispatched.
+            execution.ownership_generation == 0
+            and execution.checkpoint_version == 0
+            and execution.started_at is None
+            and checkpoint is None
+            and task.execution_generation == _ADMISSION_GENERATION_PINS["task_reservation"]
+            or
+            # Once execution started, the append-only cursor and all three
+            # ownership domains must agree. A dispatching phase remains terminal
+            # evidence of an uncertain side effect and is never resumed here.
+            checkpoint is not None
+            and checkpoint.owner_id == edge.owner_id
+            and checkpoint.job_id == job.id
+            and checkpoint.task_id == task.id
+            and checkpoint.execution_id == execution.id
+            and checkpoint.version == execution.checkpoint_version
+            and checkpoint.ownership_generation == job.ownership_generation == execution.ownership_generation
+            and checkpoint.reservation_generation == task.execution_generation
+            and checkpoint.phase in {"ready", "attempt_started", "dispatching", "step_completed", "terminal"}
+            and checkpoint.task_steps_sha256 == _steps_digest(task.steps_json or "[]")
+        )
+    )
+    return admitted or running or waiting_children or terminal
 
 
 def _validate_persisted_batch(
@@ -433,7 +476,7 @@ def _validate_persisted_batch(
             raise DelegationAdmissionError("Persisted delegation batch has missing or cross-owner child records.")
 
         child_checkpoint = None
-        if child_execution.status in {"running", "waiting_children"}:
+        if child_execution.status in {"running", "waiting_children", "succeeded", "failed", "cancelled"}:
             checkpoint_rows = list(db.scalars(
                 select(AgentExecutionCheckpoint)
                 .where(AgentExecutionCheckpoint.execution_id == child_execution.id)

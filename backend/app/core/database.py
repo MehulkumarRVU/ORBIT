@@ -270,6 +270,23 @@ def init_db(target_engine: Engine | None = None) -> None:
                 connection.exec_driver_sql(
                     "ALTER TABLE agent_delegation_requests ADD COLUMN child_manifest_json TEXT"
                 )
+            child_claim_columns = {
+                row[1] for row in connection.exec_driver_sql(
+                    "PRAGMA table_info(agent_delegation_job_claims)"
+                ).all()
+            }
+            if "authorized_at" not in child_claim_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_delegation_job_claims ADD COLUMN authorized_at DATETIME"
+                )
+            if "authorized_claim_token" not in child_claim_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_delegation_job_claims ADD COLUMN authorized_claim_token VARCHAR(36)"
+                )
+            if "authorized_claim_generation" not in child_claim_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE agent_delegation_job_claims ADD COLUMN authorized_claim_generation INTEGER"
+                )
             connection.exec_driver_sql(
                 """
                 CREATE TRIGGER IF NOT EXISTS tool_executions_no_update
@@ -315,7 +332,7 @@ def init_db(target_engine: Engine | None = None) -> None:
                     (OLD.state = 'queued' AND NEW.state IN ('running', 'cancelled')) OR
                     (OLD.state = 'running' AND NEW.state IN ('retry_wait', 'waiting_children', 'succeeded', 'failed', 'cancelled')) OR
                     (OLD.state = 'retry_wait' AND NEW.state IN ('running', 'failed', 'cancelled')) OR
-                    (OLD.state = 'waiting_children' AND NEW.state IN ('cancelled', 'failed'))
+                    (OLD.state = 'waiting_children' AND NEW.state IN ('queued', 'cancelled', 'failed'))
                 )
                 BEGIN
                     SELECT RAISE(ABORT, 'invalid background job state transition');
@@ -337,6 +354,27 @@ def init_db(target_engine: Engine | None = None) -> None:
                 BEFORE DELETE ON agent_delegation_requests
                 BEGIN
                     SELECT RAISE(ABORT, 'agent_delegation_requests are immutable');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_parent_resumes_immutable_update
+                BEFORE UPDATE OF id, owner_id, request_id, parent_execution_id,
+                    parent_task_id, parent_job_id, yield_checkpoint_version,
+                    result_manifest_json, result_digest, created_at
+                ON agent_parent_resumes
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_parent_resume identity and result manifest are immutable');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_parent_resumes_no_delete
+                BEFORE DELETE ON agent_parent_resumes
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_parent_resume history is retained');
                 END
                 """
             )

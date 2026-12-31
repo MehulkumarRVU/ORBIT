@@ -24,19 +24,28 @@ from app.agents.registry import (
 )
 from app.agents.task_reservation import AgentTaskReservation, reserve_agent_task
 from app.core.database import create_db_engine, init_db
+from app.jobs.delegated_claims import (
+    DelegatedChildClaimError,
+    authorize_delegated_child_execution,
+    claim_authorized_child_for_worker,
+    claim_delegated_child_job,
+)
 from app.jobs.fencing import JobLeaseFence
 from app.jobs.service import JobConflictError, JobService, transition_job, utcnow
 from app.jobs.worker import JobWorker
 from app.models.entities import (
     AgentDelegation,
+    AgentDelegationJobClaim,
     AgentDelegationRequest,
     AgentExecution,
     AgentExecutionCheckpoint,
+    AgentParentResume,
     AgentTask,
     BackgroundJob,
     BackgroundJobEvent,
     DailyPolicyLimit,
     SystemControlState,
+    ToolExecution,
 )
 from app.security.emergency_stop import trigger_emergency_stop
 from app.tools.execution_fence import ExecutionFenceLost
@@ -71,7 +80,10 @@ def _definition(
     )
 
 
-def _running_parent(delegation_db, *, nested_child: bool = False, sibling: bool = False):
+def _running_parent(
+    delegation_db, *, nested_child: bool = False, sibling: bool = False,
+    parent_steps: list[dict[str, object]] | None = None,
+):
     parent_def = _definition(
         "orbit.parent", parent=True,
         allowed_children=("orbit.child", "orbit.sibling") if sibling else ("orbit.child",),
@@ -95,7 +107,8 @@ def _running_parent(delegation_db, *, nested_child: bool = False, sibling: bool 
         task = AgentTask(
             owner_id="owner", agent_id=parent_def.agent_id, registry_version=1,
             definition_fingerprint=parent_fingerprint, privacy_ceiling="local_only",
-            objective="Parent objective", status="planned", steps_json=json.dumps([{"id": 0, "action": "delegate"}]),
+            objective="Parent objective", status="planned",
+            steps_json=json.dumps(parent_steps or [{"id": 0, "action": "delegate"}]),
         )
         db.add(task)
         if db.get(SystemControlState, "global") is None:
@@ -389,6 +402,1113 @@ def _admit_one_child(delegation_db, *, request_key: str):
     return result
 
 
+def _child_claim_registry() -> AgentRegistry:
+    return AgentRegistry((_definition("orbit.parent", parent=True), _definition("orbit.child", provider="cloud")))
+
+
+def _claimed_child_job(delegation_db, *, request_key: str):
+    child = _admit_one_child(delegation_db, request_key=request_key).children[0]
+    registry = _child_claim_registry()
+    claim = claim_delegated_child_job(
+        delegation_db, job_id=child.job_id, owner_id="owner", registry=registry,
+    )
+    return child, registry, claim
+
+
+def test_delegated_child_claim_is_fenced_and_does_not_enable_execution(delegation_db) -> None:
+    admitted = _admit_one_child(delegation_db, request_key="child-claim-valid-001")
+    child = admitted.children[0]
+    with delegation_db() as db:
+        before_checkpoints = db.scalar(select(func.count()).select_from(AgentExecutionCheckpoint))
+
+    claim = claim_delegated_child_job(
+        delegation_db, job_id=child.job_id, owner_id="owner", registry=_child_claim_registry(),
+    )
+    assert (claim.job_id, claim.owner_id, claim.generation) == (child.job_id, "owner", 1)
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        task = db.get(AgentTask, child.task_id)
+        execution = db.get(AgentExecution, child.execution_id)
+        persisted = db.get(AgentDelegationJobClaim, child.job_id)
+        assert job is not None and job.state == "queued" and job.ownership_generation == 0
+        assert task is not None and task.status == "planned" and task.execution_generation == 0
+        assert execution is not None and execution.status == "admitted" and execution.ownership_generation == 0
+        assert persisted is not None and persisted.claim_token == claim.token and persisted.claim_generation == 1
+        assert db.scalar(select(func.count()).select_from(AgentExecutionCheckpoint)) == before_checkpoints
+
+
+def test_concurrent_delegated_child_claim_has_one_winner(delegation_db) -> None:
+    admitted = _admit_one_child(delegation_db, request_key="child-claim-race-001")
+    child = admitted.children[0]
+
+    def claim_once():
+        try:
+            return claim_delegated_child_job(
+                delegation_db, job_id=child.job_id, owner_id="owner", registry=_child_claim_registry(),
+            )
+        except DelegatedChildClaimError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _index: claim_once(), range(2)))
+    assert sum(result is not None for result in results) == 1
+    with delegation_db() as db:
+        claim = db.get(AgentDelegationJobClaim, child.job_id)
+        assert claim is not None and claim.claim_generation == 1
+
+
+def test_expired_delegated_child_claim_advances_its_fencing_generation(delegation_db) -> None:
+    child = _admit_one_child(delegation_db, request_key="child-claim-expiry-001").children[0]
+    first = claim_delegated_child_job(
+        delegation_db, job_id=child.job_id, owner_id="owner", registry=_child_claim_registry(), lease_seconds=10,
+    )
+    with delegation_db() as db:
+        persisted = db.get(AgentDelegationJobClaim, child.job_id)
+        assert persisted is not None
+        persisted.lease_expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+
+    second = claim_delegated_child_job(
+        delegation_db, job_id=child.job_id, owner_id="owner", registry=_child_claim_registry(), lease_seconds=10,
+    )
+    assert second.generation == first.generation + 1
+    assert second.token != first.token
+
+
+def test_delegated_child_claim_rejects_wrong_owner_without_mutation(delegation_db) -> None:
+    admitted = _admit_one_child(delegation_db, request_key="child-claim-owner-001")
+    before = _protected_state_snapshot(delegation_db)
+    with pytest.raises(DelegatedChildClaimError, match="owner"):
+        claim_delegated_child_job(
+            delegation_db, job_id=admitted.children[0].job_id,
+            owner_id="other-owner", registry=_child_claim_registry(),
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+@pytest.mark.parametrize("generation_domain", ["job", "execution", "reservation"])
+def test_delegated_child_claim_rejects_stale_generation_without_mutation(
+    delegation_db, generation_domain: str,
+) -> None:
+    child = _admit_one_child(delegation_db, request_key=f"child-claim-generation-{generation_domain}").children[0]
+    with delegation_db() as db:
+        if generation_domain == "job":
+            record, field = db.get(BackgroundJob, child.job_id), "ownership_generation"
+        elif generation_domain == "execution":
+            record, field = db.get(AgentExecution, child.execution_id), "ownership_generation"
+        else:
+            record, field = db.get(AgentTask, child.task_id), "execution_generation"
+        assert record is not None
+        setattr(record, field, 4)
+        db.commit()
+    before = _protected_state_snapshot(delegation_db)
+
+    with pytest.raises(DelegatedChildClaimError):
+        claim_delegated_child_job(
+            delegation_db, job_id=child.job_id, owner_id="owner", registry=_child_claim_registry(),
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+@pytest.mark.parametrize("corruption", ["cancelled", "invalid_lineage", "emergency_stop", "rollback"])
+def test_delegated_child_claim_rejects_unsafe_state_and_rolls_back(delegation_db, corruption: str) -> None:
+    child = _admit_one_child(delegation_db, request_key=f"child-claim-invalid-{corruption}").children[0]
+
+    if corruption in {"cancelled", "invalid_lineage"}:
+        with delegation_db() as db:
+            edge = db.get(AgentDelegation, child.delegation_id)
+            assert edge is not None
+            if corruption == "cancelled":
+                edge.status = "cancelled"
+            else:
+                edge.root_execution_id = child.execution_id
+            db.commit()
+    elif corruption == "emergency_stop":
+        with delegation_db() as db:
+            trigger_emergency_stop(db, reason="delegated child claim test")
+
+    if corruption == "rollback":
+        engine = delegation_db.kw["bind"]
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER reject_delegated_claim BEFORE INSERT ON agent_delegation_job_claims "
+                f"WHEN NEW.job_id = '{child.job_id}' BEGIN SELECT RAISE(ABORT, 'injected claim failure'); END"
+            )
+
+    before = _protected_state_snapshot(delegation_db)
+    if corruption == "rollback":
+        with pytest.raises(Exception, match="injected claim failure"):
+            claim_delegated_child_job(
+                delegation_db, job_id=child.job_id, owner_id="owner", registry=_child_claim_registry(),
+            )
+    else:
+        with pytest.raises(DelegatedChildClaimError):
+            claim_delegated_child_job(
+                delegation_db, job_id=child.job_id, owner_id="owner", registry=_child_claim_registry(),
+            )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+def test_child_execution_authorization_is_scoped_idempotent_and_non_executing(delegation_db) -> None:
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-auth-valid-001")
+    before_quota = _protected_state_snapshot(delegation_db)
+    arguments = dict(
+        job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=registry,
+    )
+    authorized = authorize_delegated_child_execution(delegation_db, **arguments)
+    replay = authorize_delegated_child_execution(delegation_db, **arguments)
+    assert replay == authorized
+    assert authorized.privacy_ceiling == "local_only"
+    assert authorized.provider_preference == "local"
+    assert authorized.allowed_tool_ids == ()
+    assert authorized.context_access == "none"
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        task = db.get(AgentTask, child.task_id)
+        execution = db.get(AgentExecution, child.execution_id)
+        persisted = db.get(AgentDelegationJobClaim, child.job_id)
+        assert job is not None and job.state == "queued"
+        assert task is not None and task.status == "planned" and task.execution_generation == 0
+        assert execution is not None and execution.status == "admitted" and execution.ownership_generation == 0
+        assert persisted is not None and persisted.authorized_at == authorized.authorized_at
+        assert db.scalar(select(func.count()).select_from(BackgroundJobEvent).where(
+            BackgroundJobEvent.job_id == child.job_id,
+            BackgroundJobEvent.event_type == "delegated_child_authorized",
+        )) == 1
+        assert db.scalar(select(func.count()).select_from(AgentExecutionCheckpoint)) == 2
+        assert db.scalar(select(DailyPolicyLimit.used_today).where(
+            DailyPolicyLimit.action_type == "agent_delegate"
+        )) == 1
+    after = _protected_state_snapshot(delegation_db)
+    assert after != before_quota  # Exactly one authorization timestamp/event was persisted.
+    assert authorize_delegated_child_execution(delegation_db, **arguments) == authorized
+    assert _protected_state_snapshot(delegation_db) == after
+
+
+@pytest.mark.parametrize("invalid", ["wrong_owner", "wrong_token", "stale_generation", "expired"])
+def test_child_execution_authorization_rejects_invalid_claim_without_mutation(delegation_db, invalid: str) -> None:
+    child, registry, claim = _claimed_child_job(delegation_db, request_key=f"child-auth-invalid-{invalid}")
+    owner_id = "other-owner" if invalid == "wrong_owner" else "owner"
+    token = "0" * 36 if invalid == "wrong_token" else claim.token
+    generation = claim.generation + 1 if invalid == "stale_generation" else claim.generation
+    if invalid == "expired":
+        with delegation_db() as db:
+            persisted = db.get(AgentDelegationJobClaim, child.job_id)
+            assert persisted is not None
+            persisted.lease_expires_at = utcnow() - timedelta(seconds=1)
+            db.commit()
+    before = _protected_state_snapshot(delegation_db)
+
+    with pytest.raises(DelegatedChildClaimError):
+        authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id=owner_id,
+            claim_token=token, claim_generation=generation, registry=registry,
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+def test_replaced_child_claim_invalidates_old_authorization_identity(delegation_db) -> None:
+    child, registry, first = _claimed_child_job(delegation_db, request_key="child-auth-replaced-001")
+    with delegation_db() as db:
+        persisted = db.get(AgentDelegationJobClaim, child.job_id)
+        assert persisted is not None
+        persisted.authorized_at = utcnow()
+        persisted.lease_expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+    replacement = claim_delegated_child_job(
+        delegation_db, job_id=child.job_id, owner_id="owner", registry=registry,
+    )
+    assert replacement.generation == first.generation + 1
+    assert replacement.token != first.token
+    with pytest.raises(DelegatedChildClaimError):
+        authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id="owner", claim_token=first.token,
+            claim_generation=first.generation, registry=registry,
+        )
+    authorized = authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=replacement.token,
+        claim_generation=replacement.generation, registry=registry,
+    )
+    assert authorized.claim_generation == replacement.generation
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "cancelled_job", "cancelled_edge", "wrong_parent", "wrong_root",
+        "job_generation", "execution_generation", "reservation_generation",
+    ],
+)
+def test_child_execution_authorization_rechecks_lifecycle_and_generations(
+    delegation_db, corruption: str,
+) -> None:
+    child, registry, claim = _claimed_child_job(delegation_db, request_key=f"child-auth-recheck-{corruption}")
+    with delegation_db() as db:
+        if corruption == "cancelled_job":
+            job = db.get(BackgroundJob, child.job_id)
+            assert job is not None
+            transition_job(db, job, "cancelled", event_type="test_cancel_child_before_auth")
+        elif corruption == "cancelled_edge":
+            edge = db.get(AgentDelegation, child.delegation_id)
+            assert edge is not None
+            edge.status = "cancelled"
+        elif corruption == "wrong_parent":
+            edge = db.get(AgentDelegation, child.delegation_id)
+            assert edge is not None
+            edge.parent_execution_id = child.execution_id
+        elif corruption == "wrong_root":
+            edge = db.get(AgentDelegation, child.delegation_id)
+            assert edge is not None
+            edge.root_execution_id = child.execution_id
+        elif corruption == "job_generation":
+            job = db.get(BackgroundJob, child.job_id)
+            assert job is not None
+            job.ownership_generation = 5
+        elif corruption == "execution_generation":
+            execution = db.get(AgentExecution, child.execution_id)
+            assert execution is not None
+            execution.ownership_generation = 5
+        else:
+            task = db.get(AgentTask, child.task_id)
+            assert task is not None
+            task.execution_generation = 5
+        db.commit()
+    before = _protected_state_snapshot(delegation_db)
+
+    with pytest.raises(DelegatedChildClaimError):
+        authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+            claim_generation=claim.generation, registry=registry,
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+def test_child_execution_authorization_rechecks_expiry_after_lineage_validation(
+    delegation_db, monkeypatch,
+) -> None:
+    import app.jobs.delegated_claims as claims_module
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-auth-expiry-race-001")
+    validate_lineage = claims_module._validate_claim_lineage
+
+    def expire_claim_after_lineage(db, *args, **kwargs):
+        result = validate_lineage(db, *args, **kwargs)
+        persisted = db.get(AgentDelegationJobClaim, child.job_id)
+        assert persisted is not None
+        persisted.lease_expires_at = utcnow() - timedelta(seconds=1)
+        return result
+
+    monkeypatch.setattr(claims_module, "_validate_claim_lineage", expire_claim_after_lineage)
+    before = _protected_state_snapshot(delegation_db)
+    with pytest.raises(DelegatedChildClaimError, match="expired during authorization"):
+        authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+            claim_generation=claim.generation, registry=registry,
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+def test_child_execution_authorization_rechecks_emergency_stop(delegation_db) -> None:
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-auth-stop-001")
+    with delegation_db() as db:
+        trigger_emergency_stop(db, reason="stop after child claim")
+    before = _protected_state_snapshot(delegation_db)
+    with pytest.raises(DelegatedChildClaimError):
+        authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+            claim_generation=claim.generation, registry=registry,
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+def test_child_execution_authorization_rechecks_security_authority(delegation_db, monkeypatch) -> None:
+    import app.jobs.delegated_claims as claims_module
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-auth-authority-001")
+    before = _protected_state_snapshot(delegation_db)
+    monkeypatch.setattr(
+        claims_module.SecurityAuthority,
+        "authorize",
+        lambda _self, *_args, **_kwargs: SimpleNamespace(allowed=False),
+    )
+    with pytest.raises(DelegatedChildClaimError, match="SecurityAuthority"):
+        authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+            claim_generation=claim.generation, registry=registry,
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+def test_concurrent_child_execution_authorization_is_idempotent(delegation_db) -> None:
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-auth-race-001")
+
+    def authorize():
+        return authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+            claim_generation=claim.generation, registry=registry,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _index: authorize(), range(2)))
+    assert results[0] == results[1]
+    with delegation_db() as db:
+        assert db.scalar(select(func.count()).select_from(BackgroundJobEvent).where(
+            BackgroundJobEvent.job_id == child.job_id,
+            BackgroundJobEvent.event_type == "delegated_child_authorized",
+        )) == 1
+
+
+def test_child_execution_authorization_rolls_back_on_persistence_failure(delegation_db) -> None:
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-auth-rollback-001")
+    engine = delegation_db.kw["bind"]
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER reject_child_authorization BEFORE UPDATE OF authorized_at "
+            "ON agent_delegation_job_claims "
+            f"WHEN NEW.job_id = '{child.job_id}' BEGIN SELECT RAISE(ABORT, 'injected authorization failure'); END"
+        )
+    before = _protected_state_snapshot(delegation_db)
+    with pytest.raises(Exception, match="injected authorization failure"):
+        authorize_delegated_child_execution(
+            delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+            claim_generation=claim.generation, registry=registry,
+        )
+    assert _protected_state_snapshot(delegation_db) == before
+
+
+def test_authorized_child_executes_once_through_sequential_worker(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-execution-valid-001")
+    authorization = authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=claim.token,
+        claim_generation=claim.generation,
+        registry=registry,
+    )
+
+    class LocalRouter:
+        async def generate_with_offline_fallback(self, _messages, **kwargs):
+            assert kwargs["preference"] == "local"
+            assert kwargs["privacy_ceiling"] == "local_only"
+            return SimpleNamespace(
+                result=SimpleNamespace(
+                    text='[{"id":1,"title":"Read local time","tool":"get_time","arguments":{}}]'
+                )
+            )
+
+    import app.jobs.worker as worker_module
+    monkeypatch.setattr(worker_module, "get_router", lambda: LocalRouter())
+    worker = JobWorker(
+        delegation_db,
+        poll_seconds=0.1,
+        lease_seconds=30,
+        agent_registry=registry,
+        jitter=lambda _maximum: 0.0,
+    )
+    assert asyncio.run(worker.process_once()) is True
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        task = db.get(AgentTask, child.task_id)
+        execution = db.get(AgentExecution, child.execution_id)
+        assert job is not None and job.state == "succeeded"
+        assert task is not None and task.status == "completed"
+        assert execution is not None and execution.id == authorization.execution_id
+        assert execution.status == "succeeded" and execution.checkpoint_version >= 4
+        assert execution.ownership_generation == job.ownership_generation > 0
+        assert task.execution_token is None and task.execution_lease_expires_at is None
+        assert db.scalar(select(func.count()).select_from(AgentExecutionCheckpoint).where(
+            AgentExecutionCheckpoint.execution_id == execution.id,
+            AgentExecutionCheckpoint.phase == "terminal",
+        )) == 1
+        tool_log = db.scalar(select(ToolExecution).where(ToolExecution.agent_execution_id == execution.id))
+        assert tool_log is not None and tool_log.tool_name == "get_time"
+
+
+def _admit_parent_for_resume(delegation_db, *, request_key: str):
+    parent_steps: list[dict[str, object]] = [
+        {"id": 0, "title": "Delegate bounded child", "tool": None, "arguments": {}, "status": "pending"},
+        {"id": 1, "title": "Continue after child result", "tool": "get_time", "arguments": {},
+         "requires_approval": False, "status": "pending"},
+    ]
+    values = _running_parent(delegation_db, parent_steps=parent_steps)
+    registry, _parent_def, _child_def, context, reservation, fence, cursor, task_id, _job_id, _fingerprint = values
+    result = admit_children(
+        delegation_db, parent_context=context, parent_reservation=reservation, parent_fence=fence,
+        parent_step_id=0, expected_checkpoint_version=cursor.version, request_key=request_key,
+        children=(ChildAdmission("orbit.child", 1, "Read local time and summarize it."),), registry=registry,
+    )
+    return values, result.children[0]
+
+
+def _local_child_router():
+    class LocalRouter:
+        async def generate_with_offline_fallback(self, _messages, **kwargs):
+            assert kwargs["preference"] == "local"
+            assert kwargs["privacy_ceiling"] == "local_only"
+            return SimpleNamespace(
+                result=SimpleNamespace(
+                    text='[{"id":1,"title":"Read local time","tool":"get_time","arguments":{}}]'
+                )
+            )
+    return LocalRouter()
+
+
+def test_successful_child_completion_resumes_exact_parent_once(delegation_db, monkeypatch) -> None:
+    import asyncio
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-success-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    worker = JobWorker(delegation_db, agent_registry=child_registry, poll_seconds=0.1, lease_seconds=30)
+
+    assert asyncio.run(worker.process_once()) is True  # child execution
+    assert asyncio.run(worker.process_once()) is True  # reconciliation and the parent resume
+    assert asyncio.run(worker.process_once()) is False
+
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        resume = db.scalar(select(AgentParentResume).where(AgentParentResume.parent_execution_id == context.execution_id))
+        assert parent_task is not None and parent_task.status == "completed"
+        assert parent is not None and parent.id == context.execution_id and parent.status == "succeeded"
+        assert parent_job is not None and parent_job.state == "succeeded"
+        assert resume is not None and resume.state == "succeeded"
+        steps = json.loads(parent_task.steps_json)
+        assert steps[0]["status"] == "completed"
+        assert steps[0]["output"]["delegated_children"][0]["execution_id"] == child.execution_id
+        assert steps[1]["status"] == "completed"
+        assert db.scalar(select(func.count()).select_from(AgentParentResume)) == 1
+        assert db.scalar(select(func.count()).select_from(AgentDelegationRequest)) == 1
+        assert db.scalar(select(DailyPolicyLimit.used_today).where(
+            DailyPolicyLimit.action_type == "agent_delegate"
+        )) == 1
+
+
+def test_failed_child_never_resumes_parent_as_success(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    from app.tools.registry import ToolRegistry
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-failed-child-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    def fail_dispatch(self, *_args, **_kwargs):
+        raise RuntimeError("simulated child operation failure")
+    monkeypatch.setattr(ToolRegistry, "execute", fail_dispatch)
+    child_worker = JobWorker(delegation_db, agent_registry=child_registry, lease_seconds=30)
+    assert asyncio.run(child_worker.process_once()) is True
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=registry).process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        resume = db.scalar(select(AgentParentResume).where(AgentParentResume.parent_execution_id == context.execution_id))
+        assert parent_task is not None and parent_task.status == "failed"
+        assert parent is not None and parent.status == "failed"
+        assert parent_job is not None and parent_job.state == "failed"
+        assert resume is not None and resume.state == "failed"
+        assert resume.error_classification in {"delegated_child_failed", "child_result_integrity_failed"}
+
+
+def test_parent_resume_crash_before_checkpoint_is_recovered_without_duplicate_intent(
+    delegation_db, monkeypatch,
+) -> None:
+    import asyncio
+    from app.agents.parent_resumption import reconcile_parent_resumptions
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-crash-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    worker = JobWorker(delegation_db, agent_registry=child_registry, poll_seconds=0.1, lease_seconds=30)
+    assert asyncio.run(worker.process_once()) is True
+    assert reconcile_parent_resumptions(
+        delegation_db, registry=registry, max_pending=100, execution_timeout_seconds=900,
+    ) == 1
+    parent_claim = worker._claim_one()
+    assert parent_claim is not None and parent_claim[0] == job_id
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, job_id)
+        assert job is not None
+        job.lease_expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+    assert worker.recover_expired_leases() == 1
+    with delegation_db() as db:
+        resume = db.scalar(select(AgentParentResume).where(AgentParentResume.parent_execution_id == context.execution_id))
+        job = db.get(BackgroundJob, job_id)
+        assert resume is not None and resume.state == "queued" and resume.worker_generation == 0
+        assert job is not None and job.state == "retry_wait"
+        job.next_retry_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+    assert asyncio.run(worker.process_once()) is True
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        resume = db.scalar(select(AgentParentResume).where(AgentParentResume.parent_execution_id == context.execution_id))
+        assert parent_task is not None and parent_task.status == "completed"
+        assert resume is not None and resume.state == "succeeded"
+        assert db.scalar(select(func.count()).select_from(AgentParentResume)) == 1
+
+
+def test_parent_resume_rechecks_child_result_and_definition_before_dispatch(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-revalidate-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    child_worker = JobWorker(delegation_db, agent_registry=child_registry, lease_seconds=30)
+    assert asyncio.run(child_worker.process_once()) is True
+    with delegation_db() as db:
+        edge = db.scalar(select(AgentDelegation).where(AgentDelegation.child_task_id == child.task_id))
+        assert edge is not None
+        edge.privacy_ceiling = "cloud_allowed"  # tampering must fail closed before parent dispatch
+        db.commit()
+
+    parent_worker = JobWorker(delegation_db, agent_registry=registry, lease_seconds=30)
+    assert asyncio.run(parent_worker.process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        resume = db.scalar(select(AgentParentResume).where(AgentParentResume.parent_execution_id == context.execution_id))
+        assert parent_task is not None and parent_task.status == "failed"
+        assert parent is not None and parent.status == "failed"
+        assert parent_job is not None and parent_job.state == "failed"
+        assert resume is not None and resume.state == "failed"
+
+
+def test_parent_resume_rejects_child_tool_permission_widening(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-tool-ceiling-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=child_registry).process_once()) is True
+    with delegation_db() as db:
+        edge = db.scalar(select(AgentDelegation).where(AgentDelegation.child_task_id == child.task_id))
+        assert edge is not None
+        edge.effective_tool_categories_json = '["system","utility"]'
+        db.commit()
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=registry).process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        assert parent_task is not None and parent_task.status == "failed"
+        assert parent is not None and parent.status == "failed"
+        assert parent_job is not None and parent_job.state == "failed"
+
+
+def test_duplicate_parent_completion_reconciliation_creates_one_intent(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from app.agents.parent_resumption import reconcile_parent_resumptions
+    from app.jobs.worker import JobWorker
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-reconcile-race-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, _task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=child_registry).process_once()) is True
+
+    def reconcile_once():
+        return reconcile_parent_resumptions(
+            delegation_db, registry=registry, max_pending=100, execution_timeout_seconds=900,
+        )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _index: reconcile_once(), (0, 1)))
+    assert sum(outcomes) == 1
+    with delegation_db() as db:
+        assert db.scalar(select(func.count()).select_from(AgentParentResume)) == 1
+        assert db.scalar(select(DailyPolicyLimit.used_today).where(
+            DailyPolicyLimit.action_type == "agent_delegate"
+        )) == 1
+    workers = [JobWorker(delegation_db, agent_registry=child_registry) for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda worker: worker._claim_one(), workers))
+    winners = [claim for claim in claims if claim is not None]
+    assert len(winners) == 1 and winners[0][0] == job_id
+    claimed_job_id, token, generation, owner_id = winners[0]
+    fence = JobLeaseFence(
+        delegation_db, job_id=claimed_job_id, owner_id=owner_id, worker_token=token,
+        generation=generation, lease_seconds=120,
+    )
+    workers[0]._execute_claimed(claimed_job_id, token, generation, owner_id, fence)
+    with delegation_db() as db:
+        parent_job = db.get(BackgroundJob, job_id)
+        resume = db.scalar(select(AgentParentResume).where(AgentParentResume.parent_execution_id == context.execution_id))
+        assert parent_job is not None and parent_job.state == "succeeded"
+        assert resume is not None and resume.state == "succeeded"
+
+
+def test_emergency_stop_prevents_parent_resume_after_child_completion(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-stop-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=child_registry).process_once()) is True
+    with delegation_db() as db:
+        trigger_emergency_stop(db, reason="Stop parent before resumption")
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=registry).process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        assert parent_task is not None and parent_task.status == "cancelled"
+        assert parent is not None and parent.status == "cancelled"
+        assert parent_job is not None and parent_job.state == "cancelled"
+        assert db.scalar(select(AgentParentResume.id).where(
+            AgentParentResume.parent_execution_id == context.execution_id,
+            AgentParentResume.state == "succeeded",
+        )) is None
+
+
+def test_cancelled_queued_child_does_not_resume_parent(delegation_db) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-child-cancel-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    with delegation_db() as db:
+        JobService(db).cancel(child.job_id, "owner")
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=registry).process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        resume = db.scalar(select(AgentParentResume).where(AgentParentResume.parent_execution_id == context.execution_id))
+        assert parent_task is not None and parent_task.status in {"failed", "cancelled"}
+        assert parent is not None and parent.status in {"failed", "cancelled"}
+        assert parent_job is not None and parent_job.state in {"failed", "cancelled"}
+        assert resume is None or resume.state != "succeeded"
+
+
+def test_expired_unstarted_child_claim_fails_parent_closed(delegation_db) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-child-expiry-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    worker = JobWorker(delegation_db, agent_registry=child_registry, lease_seconds=30)
+    claimed = claim_authorized_child_for_worker(
+        delegation_db, registry=child_registry, worker_token="expired-child-worker-token", lease_seconds=30,
+    )
+    assert claimed is not None and claimed.job_id == child.job_id
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        assert job is not None
+        job.lease_expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+    assert worker.recover_expired_leases() == 1
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=registry).process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        assert parent_task is not None and parent_task.status == "failed"
+        assert parent is not None and parent.status == "failed"
+        assert parent_job is not None and parent_job.state == "failed"
+
+
+def test_stale_child_terminal_checkpoint_blocks_parent_resume(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-stale-child-checkpoint-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=child_registry).process_once()) is True
+    _drop_checkpoint_guards(delegation_db)
+    with delegation_db() as db:
+        checkpoint = db.scalar(select(AgentExecutionCheckpoint).where(
+            AgentExecutionCheckpoint.execution_id == child.execution_id,
+            AgentExecutionCheckpoint.phase == "terminal",
+        ))
+        assert checkpoint is not None
+        checkpoint.task_steps_sha256 = "0" * 64
+        db.commit()
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=registry).process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        assert parent_task is not None and parent_task.status == "failed"
+        assert parent is not None and parent.status == "failed"
+        assert parent_job is not None and parent_job.state == "failed"
+
+
+def test_cross_owner_child_edge_blocks_parent_resume(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(delegation_db, request_key="parent-resume-cross-owner-001")
+    registry, _parent_def, _child_def, context, _reservation, _fence, _cursor, task_id, job_id, _fingerprint = values
+    child_registry = _child_claim_registry()
+    claim = claim_delegated_child_job(delegation_db, job_id=child.job_id, owner_id="owner", registry=child_registry)
+    authorize_delegated_child_execution(
+        delegation_db, job_id=child.job_id, owner_id="owner", claim_token=claim.token,
+        claim_generation=claim.generation, registry=child_registry,
+    )
+    monkeypatch.setattr(worker_module, "get_router", _local_child_router)
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=child_registry).process_once()) is True
+    with delegation_db() as db:
+        edge = db.scalar(select(AgentDelegation).where(AgentDelegation.child_task_id == child.task_id))
+        assert edge is not None
+        edge.owner_id = "other-owner"
+        db.commit()
+    assert asyncio.run(JobWorker(delegation_db, agent_registry=registry).process_once()) is False
+    with delegation_db() as db:
+        parent_task = db.get(AgentTask, task_id)
+        parent = db.scalar(select(AgentExecution).where(AgentExecution.id == context.execution_id))
+        parent_job = db.get(BackgroundJob, job_id)
+        assert parent_task is not None and parent_task.status == "failed"
+        assert parent is not None and parent.status == "failed"
+        assert parent_job is not None and parent_job.state == "failed"
+
+
+@pytest.mark.parametrize("tamper", ["missing", "revoked", "wrong_token", "stale_generation", "expired", "wrong_owner"])
+def test_worker_rejects_missing_or_changed_persisted_child_authorization(delegation_db, tamper: str) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key=f"child-auth-worker-{tamper}")
+    authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=claim.token,
+        claim_generation=claim.generation,
+        registry=registry,
+    )
+    with delegation_db() as db:
+        persisted = db.get(AgentDelegationJobClaim, child.job_id)
+        assert persisted is not None
+        if tamper == "missing":
+            db.delete(persisted)
+        elif tamper == "revoked":
+            persisted.authorized_at = None
+            persisted.authorized_claim_token = None
+            persisted.authorized_claim_generation = None
+        elif tamper == "wrong_token":
+            persisted.claim_token = str(uuid4())
+        elif tamper == "stale_generation":
+            persisted.claim_generation += 1
+        elif tamper == "expired":
+            persisted.lease_expires_at = utcnow() - timedelta(seconds=1)
+        else:
+            persisted.owner_id = "other-owner"
+        db.commit()
+    before = _protected_state_snapshot(delegation_db)
+    worker = JobWorker(delegation_db, agent_registry=registry, poll_seconds=0.1, lease_seconds=30)
+    if tamper == "wrong_owner":
+        with pytest.raises(DelegatedChildClaimError):
+            asyncio.run(worker.process_once())
+    else:
+        assert asyncio.run(worker.process_once()) is False
+    assert _protected_state_snapshot(delegation_db) == before
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        task = db.get(AgentTask, child.task_id)
+        execution = db.get(AgentExecution, child.execution_id)
+        assert job is not None and job.state == "queued"
+        assert task is not None and task.status == "planned"
+        assert execution is not None and execution.status == "admitted"
+
+
+@pytest.mark.parametrize("change", ["emergency_stop", "disabled_definition", "privacy_widened"])
+def test_worker_revalidates_stop_registry_and_privacy_before_child_execution(
+    delegation_db, change: str,
+) -> None:
+    import asyncio
+
+    from app.agents.registry import AgentRegistry
+    from app.jobs.worker import JobWorker
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key=f"child-auth-recheck-{change}")
+    authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=claim.token,
+        claim_generation=claim.generation,
+        registry=registry,
+    )
+    worker_registry = registry
+    with delegation_db() as db:
+        if change == "emergency_stop":
+            trigger_emergency_stop(db, reason="stop between authorization and child execution")
+        elif change == "privacy_widened":
+            edge = db.get(AgentDelegation, child.delegation_id)
+            assert edge is not None
+            edge.privacy_ceiling = "cloud_allowed"
+            db.commit()
+        else:
+            parent = registry.resolve("orbit.parent", 1)
+            disabled = replace(registry.resolve("orbit.child", 1), enabled=False)
+            worker_registry = AgentRegistry((parent, disabled))
+    before = _protected_state_snapshot(delegation_db)
+    worker = JobWorker(delegation_db, agent_registry=worker_registry, poll_seconds=0.1, lease_seconds=30)
+    if change == "emergency_stop":
+        # Emergency Stop may make the queued job ineligible before the worker
+        # evaluates it. Either path must leave it undispatched.
+        assert asyncio.run(worker.process_once()) is False
+    else:
+        with pytest.raises(DelegatedChildClaimError):
+            asyncio.run(worker.process_once())
+    assert _protected_state_snapshot(delegation_db) == before
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        assert job is not None
+        assert job.state == ("cancelled" if change == "emergency_stop" else "queued")
+
+
+def test_concurrent_workers_have_one_authorized_child_job_claim(delegation_db) -> None:
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-worker-claim-race-001")
+    authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=claim.token,
+        claim_generation=claim.generation,
+        registry=registry,
+    )
+
+    def claim_one(index: int):
+        return claim_authorized_child_for_worker(
+            delegation_db,
+            registry=registry,
+            worker_token=f"worker-race-{index}",
+            lease_seconds=30,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim_one, (1, 2)))
+    winners = [item for item in results if item is not None]
+    assert len(winners) == 1
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        persisted = db.get(AgentDelegationJobClaim, child.job_id)
+        assert job is not None and job.state == "running" and job.ownership_generation == 1
+        assert persisted is not None and persisted.authorized_at is not None
+        assert persisted.authorized_claim_token == persisted.claim_token
+        assert persisted.authorized_claim_generation == persisted.claim_generation
+
+
+def test_uncertain_child_tool_dispatch_is_not_replayed(delegation_db, monkeypatch) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    from app.tools.registry import ToolRegistry
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-dispatch-uncertain-001")
+    authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=claim.token,
+        claim_generation=claim.generation,
+        registry=registry,
+    )
+
+    class LocalRouter:
+        async def generate_with_offline_fallback(self, _messages, **kwargs):
+            assert kwargs["privacy_ceiling"] == "local_only"
+            return SimpleNamespace(
+                result=SimpleNamespace(
+                    text='[{"id":1,"title":"Potential external operation","tool":"get_time","arguments":{}}]'
+                )
+            )
+
+    import app.jobs.worker as worker_module
+    monkeypatch.setattr(worker_module, "get_router", lambda: LocalRouter())
+    dispatches = 0
+
+    def uncertain_dispatch(self, *_args, **_kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        raise RuntimeError("simulated crash after uncertain dispatch boundary")
+
+    monkeypatch.setattr(ToolRegistry, "execute", uncertain_dispatch)
+    worker = JobWorker(delegation_db, agent_registry=registry, poll_seconds=0.1, lease_seconds=30)
+    assert asyncio.run(worker.process_once()) is True
+    assert dispatches == 1
+    assert asyncio.run(worker.process_once()) is False
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        task = db.get(AgentTask, child.task_id)
+        execution = db.get(AgentExecution, child.execution_id)
+        latest = db.scalar(select(AgentExecutionCheckpoint).where(
+            AgentExecutionCheckpoint.execution_id == child.execution_id,
+        ).order_by(AgentExecutionCheckpoint.version.desc()))
+        assert job is not None and job.state == "failed" and not job.retry_safe
+        assert task is not None and task.status == "failed"
+        assert execution is not None and execution.status == "failed"
+        assert latest is not None and latest.phase == "dispatching"
+        assert job.attempt_count == 1
+
+
+def test_running_child_cancellation_stops_next_dispatch_and_terminalizes_execution(
+    delegation_db, monkeypatch,
+) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+    from app.tools.registry import ToolRegistry
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-running-cancel-001")
+    authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=claim.token,
+        claim_generation=claim.generation,
+        registry=registry,
+    )
+
+    class LocalRouter:
+        async def generate_with_offline_fallback(self, _messages, **kwargs):
+            assert kwargs["privacy_ceiling"] == "local_only"
+            return SimpleNamespace(
+                result=SimpleNamespace(
+                    text=(
+                        '[{"id":1,"title":"First local time read","tool":"get_time","arguments":{}},'
+                        '{"id":2,"title":"Second local time read","tool":"get_time","arguments":{}}]'
+                    )
+                )
+            )
+
+    import app.jobs.worker as worker_module
+    monkeypatch.setattr(worker_module, "get_router", lambda: LocalRouter())
+    original_execute = ToolRegistry.execute
+    dispatches = 0
+
+    def dispatch_then_cancel(self, *args, **kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        result = original_execute(self, *args, **kwargs)
+        with delegation_db() as cancel_db:
+            JobService(cancel_db).cancel(child.job_id, "owner")
+        return result
+
+    monkeypatch.setattr(ToolRegistry, "execute", dispatch_then_cancel)
+    worker = JobWorker(delegation_db, agent_registry=registry, poll_seconds=0.1, lease_seconds=30)
+    assert asyncio.run(worker.process_once()) is True
+    assert dispatches == 1
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        task = db.get(AgentTask, child.task_id)
+        execution = db.get(AgentExecution, child.execution_id)
+        assert job is not None and job.state == "cancelled"
+        assert task is not None and task.status == "cancelled"
+        assert execution is not None and execution.status == "cancelled"
+        assert task.execution_token is None and task.execution_lease_expires_at is None
+
+
+def test_crashed_child_claim_is_failed_without_automatic_replay(delegation_db) -> None:
+    import asyncio
+    from app.jobs.worker import JobWorker
+
+    child, registry, claim = _claimed_child_job(delegation_db, request_key="child-crash-before-start-001")
+    authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=claim.token,
+        claim_generation=claim.generation,
+        registry=registry,
+    )
+    worker = JobWorker(delegation_db, agent_registry=registry, poll_seconds=0.1, lease_seconds=30)
+    claimed = worker._claim_authorized_child_one()
+    assert claimed is not None
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        delegated_claim = db.get(AgentDelegationJobClaim, child.job_id)
+        assert job is not None and delegated_claim is not None
+        job.lease_expires_at = utcnow() - timedelta(seconds=1)
+        delegated_claim.lease_expires_at = utcnow() - timedelta(seconds=1)
+        db.commit()
+    assert worker.recover_expired_leases() == 1
+    assert asyncio.run(worker.process_once()) is False
+    with delegation_db() as db:
+        job = db.get(BackgroundJob, child.job_id)
+        task = db.get(AgentTask, child.task_id)
+        execution = db.get(AgentExecution, child.execution_id)
+        assert job is not None and job.state == "failed" and job.attempt_count == 1
+        assert task is not None and task.status == "failed"
+        assert execution is not None and execution.status == "failed"
+        assert db.scalar(select(func.count()).select_from(AgentExecutionCheckpoint).where(
+            AgentExecutionCheckpoint.execution_id == child.execution_id,
+        )) == 0
+
+
 def _make_child_running_with_checkpoint(delegation_db, child, *, phase: str = "attempt_started"):
     """Build the persisted shape emitted by the durable execution checkpoint path."""
     child_steps = json.dumps([{"id": 0, "action": "test", "tool": "utility.test", "arguments": {}}])
@@ -437,7 +1557,7 @@ def _drop_checkpoint_guards(delegation_db, *, drop_version_index: bool = False) 
 def _protected_state_snapshot(factory) -> tuple:
     models = (
         AgentTask, AgentExecution, AgentDelegationRequest, AgentDelegation,
-        AgentExecutionCheckpoint, BackgroundJob, BackgroundJobEvent, DailyPolicyLimit,
+        AgentDelegationJobClaim, AgentExecutionCheckpoint, BackgroundJob, BackgroundJobEvent, DailyPolicyLimit,
     )
     with factory() as db:
         snapshot = []

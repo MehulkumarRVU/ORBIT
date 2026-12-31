@@ -12,6 +12,7 @@ from app.models.entities import (
     AgentExecution,
     AgentTask,
     AgentDelegation,
+    AgentParentResume,
     ApprovalRequest,
     BackgroundJob,
     BackgroundJobEvent,
@@ -124,6 +125,11 @@ def trigger_emergency_stop(
         update(AgentDelegation)
         .where(AgentDelegation.status == "admitted")
         .values(status="cancelled")
+    )
+    db.execute(
+        update(AgentParentResume)
+        .where(AgentParentResume.state.in_(("queued", "running")))
+        .values(state="cancelled", error_classification="emergency_stop", updated_at=now, completed_at=now)
     )
 
     # Cancel all pending and unconsumed approved requests
