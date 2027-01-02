@@ -707,3 +707,52 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 - Added owner-authenticated context previews and explicit revocation APIs, plus desktop controls and retrieved-context display. No external vector store, additional dependency, or competing memory database was introduced.
 - Focused memory/registry/API tests: **49 passed**; full backend suite: **349 passed in 181.45s**, exit code 0, using writable temporary pytest cache, basetemp, and SQLite paths. Desktop tests: **21 passed across 3 files**; TypeScript check, production build, and `git diff --check` passed.
 - **Recommendation: GO for M4.1 within the local SQLite and currently supported authorization/privacy model.** Retrieval is lexical and intentionally bounded; it is not semantic/vector search, production scale certification, or authorization to override current instructions or execution controls.
+
+## M4.2 — Secure cross-agent knowledge sharing
+
+**Status:** Implemented and verified for explicit, owner-scoped planning-context sharing. This is not production-readiness certification.
+
+- Added the additive SQLite `agent_memory_share_grants` table and owner-authenticated create/list/revoke APIs. Each grant binds one agent-scoped memory to one registered recipient and `planning_context` scope, with owner/source/recipient identities, memory content/privacy snapshot, source and recipient registry pins, expiry, and revocation.
+- Revalidates grants, memory content and privacy state, owner scope, both agent definitions, credentials, and the task privacy ceiling at retrieval and immediately before provider dispatch. Rejected grants do not yield prompt content; source provenance accompanies shared excerpts as untrusted context. Revoking or deleting a memory revokes existing grants; audit history contains identifiers and metadata only.
+- Added desktop grant controls requiring explicit confirmation, with recipient, scope, status, and expiry display. No tool authority, permission widening, recursive delegation, or cross-owner access is granted.
+- Focused memory/API/registry/delegation tests: **200 passed in 112.35s**, exit code 0. Full backend suite: **355 passed in 179.09s**, exit code 0, using writable temporary pytest cache, basetemp, and SQLite paths. Desktop tests: **21 passed across 3 files**; TypeScript check, production build, and `git diff --check` passed.
+- An initial full-suite run correctly surfaced the schema-inventory test's missing expected new table; the test was updated, and the final full-suite run passed. No runtime defect was found.
+- **Recommendation: GO for M4.2 within the existing single-owner, local SQLite architecture.** Grants cover planning context only; already-dispatched provider requests cannot be recalled, browser/WebView behavior was not end-to-end tested, and this is not multi-tenant or production-load certification.
+
+## M4.3 — Adaptive planning and controlled replanning
+
+**Status:** Implemented and verified; **GO** within the existing local SQLite architecture.
+
+- Added owner-scoped revision reservations and lineage records, binding each revision to its parent task/approval/fingerprint, verified result manifest, source objective, and inherited execution deadline.
+- Replanning is limited to terminal failed/cancelled admitted plans with current registry and permission snapshots, verified child results, bounded authorized memory context, and SecurityAuthority/Emergency Stop checks. Uncertain outcomes, stale provenance, credential-like output, and elapsed deadlines fail closed.
+- A revision is a new proposed `AgentTask`; it creates no children or jobs. Existing explicit approval and separate admission are required. Sequential M2 execution remains the only execution path, and a lineage is capped at three revision attempts.
+- The desktop displays the revision reason and each added, removed, modified, and retained task, and offers an explicit proposal action; it does not approve or admit automatically.
+- Revalidates SecurityAuthority, memory grants, and source/result lineage after provider generation, clearing the ORM identity map and transaction snapshot before checks. A concurrent Emergency Stop test confirms the generated proposal is not persisted.
+- Focused approval/replanning/decomposition tests: **45 passed**, exit code 0. Full backend suite: **362 passed** in 212.18s, exit code 0, with writable temporary pytest cache and SQLite paths. Desktop tests: **22 passed** across 3 files, exit code 0; standalone `npx tsc --noEmit` and production `npm run build` passed (Vite 6.4.6; 1,590 modules). `git diff --check` passed.
+- No unresolved test failures. The diff categorization is a deterministic review aid rather than semantic proof; generated proposals still require explicit user approval and separate admission. A provider request already dispatched cannot be recalled, but its result is discarded if persisted security or lineage state changed, and execution side effects are never automatically replayed.
+
+## M4.4 — Intelligent failure recovery
+
+**Status:** Implemented and verified; **GO** within the existing local, sequential SQLite architecture.
+
+- Added owner-scoped persisted recovery assessments and append-only metadata-only recovery events. Assessments classify application, provider, policy, dependency, expiry, cancellation, and uncertain-side-effect failures from verified M2 evidence.
+- Recovery proposes only bounded options: the existing M2-safe retry, M3.1 replacement routing, M4.3 corrective/revised plans, or human intervention. It does not create a retry job or execute work, and uncertain external effects require human intervention.
+- Material recovery actions require explicit approval and a separate admission action that reuses M4.3. Admission creates only a revised plan proposal; existing M3.3 plan approval and separate admission remain mandatory before M2/M3.4 execution.
+- Revalidates the failure fingerprint, source job/execution/checkpoint, plan, agent registry, effective permissions, privacy, retry budget, replan lineage, Emergency Stop, and SecurityAuthority. Duplicate assessment/decision/admission requests are idempotent and SQLite write transactions prevent partial state.
+- The desktop exposes analyze, approve/reject, and separate admit controls plus sanitized classification, evidence, available options, replacement candidates, and recovery status. It never admits or executes recovery automatically.
+- Verification: focused recovery/integration selection **88 passed**; full backend suite **384 passed** in 231.84s; desktop Vitest **23 passed**; TypeScript check passed; production build passed (1,590 modules); `git diff --check` passed. All test processes exited code 0.
+- This remains proposal-only recovery inside one local owner and one sequential SQLite worker. Distributed workers, automatic uncertain-effect replay, live external integrations, and production-load readiness remain unsupported. The full acceptance record is [M4.4 intelligent failure recovery](../audits/P2_2_4_7_M4_4_INTELLIGENT_FAILURE_RECOVERY.md).
+
+## M4.5 — Advanced intelligence end-to-end acceptance
+
+**Status:** Acceptance completed; **GO** for the existing local, sequential SQLite scope. **NO-GO** for a production-readiness claim or distributed/parallel/uncertain-effect replay authorization.
+
+- Verified the combined M2-M4 lifecycle through existing API, worker, memory, share-grant, replanning, recovery, Emergency Stop, owner-isolation, stale-state, and concurrency suites.
+- Confirmed complex request routing/decomposition, explicit plan approval, separate admission, sequential child execution, worker replacement, verified parent resumption, and final status consistency.
+- Confirmed authorized memory and cross-agent sharing revalidation, revoked/expired access denial, privacy inheritance, credential filtering, and no cross-owner or cross-agent implicit access.
+- Confirmed failed-subtask recovery, explicit recovery approval/admission, M4.3 revised-proposal reuse, replanning, loop caps, and no uncertain-side-effect replay.
+- Confirmed stale registries, permission/privacy changes, plan/failure/result identities, duplicate/concurrent requests, and Emergency Stop fail closed across the lifecycle.
+- No concrete integration security or runtime source defect was reproduced; no unrelated source, schema, migration, dependency, or execution-engine change was required.
+- Focused M2-M4 acceptance selection: **47 passed, 54 deselected**, exit code 0. Full backend suite: **384 passed** in 208.51s, exit code 0. Desktop Vitest: **23 passed**, exit code 0. Standalone TypeScript check, production build (1,590 modules), and `git diff --check` passed.
+- Remaining gaps are the documented single-owner/single-process SQLite scope, lack of distributed and exactly-once external execution, lexical rather than semantic memory ranking, hermetic/live-provider limits, and no packaged native/WebView hardware acceptance.
+- Full evidence: [M4.5 advanced intelligence acceptance](../audits/P2_2_4_7_M4_5_ADVANCED_INTELLIGENCE_ACCEPTANCE.md).

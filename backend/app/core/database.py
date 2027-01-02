@@ -362,6 +362,24 @@ def init_db(target_engine: Engine | None = None) -> None:
                 END
                 """
             )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_failure_recovery_events_no_update
+                BEFORE UPDATE ON agent_failure_recovery_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_failure_recovery_events is append-only');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_failure_recovery_events_no_delete
+                BEFORE DELETE ON agent_failure_recovery_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_failure_recovery_events is append-only');
+                END
+                """
+            )
             connection.exec_driver_sql("DROP TRIGGER IF EXISTS background_jobs_valid_state_transition")
             connection.exec_driver_sql(
                 """

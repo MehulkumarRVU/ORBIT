@@ -16,7 +16,11 @@ import {
 import { orbitApi } from "../services/api";
 import type {
   AgentTask,
+  AgentFailureRecovery,
+  AgentRecoveryAction,
   AgentMemoryContext,
+  AgentMemoryShareGrant,
+  AgentDefinition,
   ApprovalRequest,
   DecompositionPlanExecution,
   MemoryScope,
@@ -137,7 +141,11 @@ export function MemoryView() {
   const [memoryScope, setMemoryScope] = useState<MemoryScope>("user");
   const [selectedAgentId, setSelectedAgentId] = useState("");
   const [sourceTaskId, setSourceTaskId] = useState("");
-  const [agentDefinitions, setAgentDefinitions] = useState<{ agent_id: string; display_name: string }[]>([]);
+  const [agentDefinitions, setAgentDefinitions] = useState<AgentDefinition[]>([]);
+  const [shareGrants, setShareGrants] = useState<AgentMemoryShareGrant[]>([]);
+  const [shareRecipients, setShareRecipients] = useState<Record<string, string>>({});
+  const [shareExpiryDays, setShareExpiryDays] = useState<Record<string, number>>({});
+  const [memoryError, setMemoryError] = useState<string | null>(null);
   const [sourceTasks, setSourceTasks] = useState<AgentTask[]>([]);
   const [tags, setTags] = useState("");
   const [importance, setImportance] = useState(4);
@@ -145,14 +153,22 @@ export function MemoryView() {
   const [editContent, setEditContent] = useState("");
 
   const load = useCallback(async () => {
-    const [data, definitions, tasks] = await Promise.all([
-      orbitApi.listMemories(query, filterType),
-      orbitApi.listAgents(),
-      orbitApi.listAgentTasks(),
-    ]);
-    setItems(data);
-    setAgentDefinitions(definitions);
-    setSourceTasks(tasks);
+    try {
+      const [data, definitions, tasks, shares] = await Promise.all([
+        orbitApi.listMemories(query, filterType),
+        orbitApi.listAgents(),
+        orbitApi.listAgentTasks(),
+        orbitApi.listAgentMemoryShares(),
+      ]);
+      setItems(data);
+      setAgentDefinitions(definitions);
+      setSourceTasks(tasks);
+      setShareGrants(shares);
+      setMemoryError(null);
+    } catch (error) {
+      setMemoryError(error instanceof Error ? error.message : "Memory and sharing state could not be loaded.");
+      throw error;
+    }
   }, [query, filterType]);
 
   useEffect(() => {
@@ -185,6 +201,44 @@ export function MemoryView() {
     await load();
   };
 
+  const handleShare = async (item: MemoryItem) => {
+    const recipientId = shareRecipients[item.id];
+    const recipient = agentDefinitions.find((agent) => agent.agent_id === recipientId);
+    if (!recipient || !item.agent_id) {
+      setMemoryError("Select an enabled recipient agent before authorizing a share.");
+      return;
+    }
+    if (!window.confirm(
+      `Authorize ${recipient.display_name} to use this agent-specific memory as planning context until it expires?`
+    )) {
+      return;
+    }
+    try {
+      const expiresAt = new Date(
+        Date.now() + (shareExpiryDays[item.id] ?? 30) * 24 * 60 * 60 * 1000
+      ).toISOString();
+      await orbitApi.createAgentMemoryShare({
+        memory_id: item.id,
+        recipient_agent_id: recipientId,
+        permitted_scope: "planning_context",
+        expires_at: expiresAt,
+      });
+      await load();
+    } catch (error) {
+      setMemoryError(error instanceof Error ? error.message : "The memory share could not be authorized.");
+    }
+  };
+
+  const handleRevokeShare = async (grant: AgentMemoryShareGrant) => {
+    if (!window.confirm("Revoke this agent's access to the shared planning context?")) return;
+    try {
+      await orbitApi.revokeAgentMemoryShare(grant.id);
+      await load();
+    } catch (error) {
+      setMemoryError(error instanceof Error ? error.message : "The memory share could not be revoked.");
+    }
+  };
+
   return (
     <div className="h-full flex flex-col gap-4 overflow-y-auto pr-1">
       <div className="hud-panel rounded-2xl p-5">
@@ -192,7 +246,7 @@ export function MemoryView() {
           <div>
             <h2 className="text-lg font-semibold text-slate-100">Persistent Memory Vault</h2>
             <p className="text-xs text-slate-400">
-              Your private, user-controlled knowledge base injected locally into ORBIT conversations.
+              Owner-controlled SQLite knowledge. Agent-specific sharing is explicit, recipient-bound, and planning-only.
             </p>
           </div>
           <span className="flex items-center gap-1.5 text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-400/30 rounded-full px-3 py-1">
@@ -284,6 +338,11 @@ export function MemoryView() {
           </button>
         </form>
       </div>
+      {memoryError && (
+        <p role="alert" className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          {memoryError}
+        </p>
+      )}
 
       <div className="flex items-center gap-2.5">
         <div className="relative flex-1">
@@ -378,6 +437,81 @@ export function MemoryView() {
             {item.tags && (
               <p className="text-[11px] font-mono text-slate-400">#{item.tags.replaceAll(",", " #")}</p>
             )}
+            {item.memory_scope === "agent" && item.agent_id && (
+              <div className="rounded-xl border border-violet-400/20 bg-violet-500/5 p-3 space-y-2">
+                <p className="text-[10px] uppercase tracking-wide text-violet-200">
+                  Explicit cross-agent sharing · planning context only · no tool authority
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <select
+                    value={shareRecipients[item.id] ?? ""}
+                    onChange={(event) => setShareRecipients((current) => ({
+                      ...current,
+                      [item.id]: event.target.value,
+                    }))}
+                    aria-label={`Recipient agent for ${item.id}`}
+                    className="min-w-36 flex-1 hud-card rounded-lg px-2 py-1.5 text-xs text-slate-200 outline-none"
+                  >
+                    <option value="">Select recipient</option>
+                    {agentDefinitions
+                      .filter((agent) => agent.agent_id !== item.agent_id && agent.memory_access === "owner_memory")
+                      .map((agent) => (
+                        <option key={agent.agent_id} value={agent.agent_id}>{agent.display_name}</option>
+                      ))}
+                  </select>
+                  <select
+                    value={shareExpiryDays[item.id] ?? 30}
+                    onChange={(event) => setShareExpiryDays((current) => ({
+                      ...current,
+                      [item.id]: Number(event.target.value),
+                    }))}
+                    aria-label={`Share expiration for ${item.id}`}
+                    className="hud-card rounded-lg px-2 py-1.5 text-xs text-slate-200 outline-none"
+                  >
+                    {[1, 7, 30, 90].map((days) => (
+                      <option key={days} value={days}>{days} days</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleShare(item)}
+                    disabled={
+                      Boolean(item.revoked_at) ||
+                      Boolean(item.expires_at && Date.parse(item.expires_at) <= Date.now()) ||
+                      !shareRecipients[item.id] ||
+                      shareGrants.some((grant) =>
+                        grant.memory_id === item.id &&
+                        grant.recipient_agent_id === shareRecipients[item.id] &&
+                        grant.status === "active"
+                      )
+                    }
+                    className="rounded-lg border border-violet-300/30 bg-violet-500/15 px-3 py-1.5 text-xs text-violet-100 disabled:opacity-40"
+                  >
+                    Authorize share
+                  </button>
+                </div>
+                {shareGrants
+                  .filter((grant) => grant.memory_id === item.id)
+                  .map((grant) => (
+                    <div key={grant.id} className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
+                      <span>
+                        {grant.source_agent_id} → {grant.recipient_agent_id} · {grant.status} · expires{" "}
+                        {new Date(grant.expires_at).toLocaleDateString()}
+                      </span>
+                      {grant.status !== "revoked" && (
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeShare(grant)}
+                          className="text-rose-300 hover:text-rose-200"
+                          aria-label={`Revoke share ${grant.id}`}
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            )}
           </div>
         ))}
         {items.length === 0 && (
@@ -399,8 +533,10 @@ export function AgentsView() {
   const [planExecutionStatuses, setPlanExecutionStatuses] = useState<
     Record<string, DecompositionPlanExecution | null>
   >({});
+  const [failureRecoveries, setFailureRecoveries] = useState<Record<string, AgentFailureRecovery[]>>({});
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [agentApprovalIds, setAgentApprovalIds] = useState<Record<string, string[]>>({});
+  const [replanReasons, setReplanReasons] = useState<Record<string, string>>({});
   const [approvalNotice, setApprovalNotice] = useState("");
   const [objective, setObjective] = useState("");
   const [appChoice, setAppChoice] = useState("notepad");
@@ -431,7 +567,7 @@ export function AgentsView() {
     }));
     setMemoryContexts(contexts);
     const statuses: Record<string, DecompositionPlanExecution | null> = {};
-    await Promise.all(tk.filter((task) => task.decomposition_status === "approved").map(async (task) => {
+    await Promise.all(tk.filter((task) => task.decomposition_status !== "not_required").map(async (task) => {
       try {
         statuses[task.id] = await orbitApi.getAgentPlanExecutionStatus(task.id);
       } catch {
@@ -439,6 +575,15 @@ export function AgentsView() {
       }
     }));
     setPlanExecutionStatuses(statuses);
+    const recoveries: Record<string, AgentFailureRecovery[]> = {};
+    await Promise.all(tk.filter((task) => ["failed", "cancelled"].includes(task.status)).map(async (task) => {
+      try {
+        recoveries[task.id] = await orbitApi.getAgentFailureRecoveries(task.id);
+      } catch {
+        recoveries[task.id] = [];
+      }
+    }));
+    setFailureRecoveries(recoveries);
   }, []);
 
   useEffect(() => {
@@ -588,6 +733,80 @@ export function AgentsView() {
       await loadAll();
     } catch (caught) {
       setApprovalNotice(caught instanceof Error ? caught.message : "The approved plan could not be admitted.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const proposeRevision = async (task: AgentTask) => {
+    const reason = (replanReasons[task.id] ?? "").trim();
+    if (!reason) return;
+    setBusy(true);
+    setApprovalNotice("");
+    try {
+      const reasonKey = encodeURIComponent(reason).replace(/%/g, "_").slice(0, 24) || "revision";
+      const requestKey = `replan-${task.id}-${task.decomposition_fingerprint.slice(0, 12)}-${reasonKey}`;
+      await orbitApi.proposeAgentPlanRevision(
+        task.id,
+        task.decomposition_fingerprint,
+        requestKey,
+        reason
+      );
+      setReplanReasons((current) => ({ ...current, [task.id]: "" }));
+      setApprovalNotice("A revised plan proposal was created. Review and approve it separately before admission.");
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "The revised plan could not be proposed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const assessFailure = async (task: AgentTask) => {
+    setBusy(true);
+    setApprovalNotice("");
+    try {
+      await orbitApi.assessAgentFailure(task.id);
+      setApprovalNotice("Failure evidence recorded. Review the recovery options; no work has been admitted.");
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "Failure analysis could not be recorded.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const decideRecovery = async (
+    recovery: AgentFailureRecovery,
+    decision: "approve" | "reject",
+    action: AgentRecoveryAction
+  ) => {
+    setBusy(true);
+    setApprovalNotice("");
+    try {
+      await orbitApi.decideAgentFailureRecovery(recovery.id, decision, action);
+      setApprovalNotice(
+        decision === "approve"
+          ? `Recovery action "${action}" approved. Admit it separately to create a revised plan proposal.`
+          : "Recovery proposal rejected."
+      );
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "Recovery decision could not be saved.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const admitRecovery = async (recovery: AgentFailureRecovery) => {
+    setBusy(true);
+    setApprovalNotice("");
+    try {
+      await orbitApi.admitAgentFailureRecovery(recovery.id);
+      setApprovalNotice("Recovery admitted as a revised plan proposal. Review and approve that plan separately.");
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "Recovery admission was blocked.");
     } finally {
       setBusy(false);
     }
@@ -802,6 +1021,41 @@ export function AgentsView() {
                             CURRENT SUBTASK: {currentPlanTask.execution_order}. {currentPlanTask.description}
                           </p>
                         )}
+                        {planExecution?.revision_number != null && (
+                          <div className="mt-1">
+                            <p>
+                              REVISION {planExecution.revision_number}
+                              {planExecution.parent_task_id ? ` · SOURCE ${planExecution.parent_task_id}` : ""}
+                            </p>
+                            {planExecution.replan_reason && <p>REASON: {planExecution.replan_reason}</p>}
+                            {planExecution.change_summary && (
+                              <div>
+                                <p>
+                                  CHANGES: +{planExecution.change_summary.added.length}
+                                  {" · "}{planExecution.change_summary.removed.length} removed
+                                  {" · "}{planExecution.change_summary.modified.length} modified
+                                  {" · "}{planExecution.change_summary.retained.length} retained
+                                </p>
+                                <ul className="mt-1 space-y-0.5">
+                                  {planExecution.change_summary.added.map((change) => (
+                                    <li key={`added-${change.proposal_id}`}>ADDED: {change.description}</li>
+                                  ))}
+                                  {planExecution.change_summary.removed.map((change) => (
+                                    <li key={`removed-${change.task_id}`}>REMOVED: {change.description}</li>
+                                  ))}
+                                  {planExecution.change_summary.modified.map((change) => (
+                                    <li key={`modified-${change.task_id}`}>
+                                      MODIFIED: {change.previous} -&gt; {change.proposed}
+                                    </li>
+                                  ))}
+                                  {planExecution.change_summary.retained.map((change) => (
+                                    <li key={`retained-${change.task_id}`}>RETAINED: {change.description}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )}
                         {planExecution?.safe_failure_explanation && (
                           <p className="mt-1 text-rose-200">{planExecution.safe_failure_explanation}</p>
                         )}
@@ -810,6 +1064,32 @@ export function AgentsView() {
                         )}
                       </div>
                     )}
+                    {task.decomposition_status === "approved"
+                      && ["failed", "cancelled", "blocked"].includes(
+                        planExecution?.orchestration_status ?? ""
+                      ) && (
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            value={replanReasons[task.id] ?? ""}
+                            onChange={(event) => setReplanReasons((current) => ({
+                              ...current,
+                              [task.id]: event.target.value,
+                            }))}
+                            maxLength={500}
+                            placeholder="Why is a revised plan needed?"
+                            className="min-w-[220px] flex-1 rounded-lg border border-amber-400/20 bg-black/25 px-3 py-1.5 text-xs text-slate-100"
+                            aria-label="Reason for revised plan"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void proposeRevision(task)}
+                            disabled={busy || !(replanReasons[task.id] ?? "").trim()}
+                            className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-100 disabled:opacity-50"
+                          >
+                            Propose revision
+                          </button>
+                        </div>
+                      )}
                     <p className="text-[11px] text-slate-400">
                       {task.status === "waiting_children"
                         ? "Plan admitted. Child tasks execute sequentially under the existing authorization checks."
@@ -838,6 +1118,97 @@ export function AgentsView() {
                     </div>
                   </>
                 )}
+                {["failed", "cancelled"].includes(task.status) && (
+                  <section className="space-y-2 rounded-lg border border-amber-400/20 bg-amber-500/5 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-semibold text-amber-100">Failure recovery</h4>
+                        <p className="text-[10px] text-slate-400">
+                          Analysis proposes options only. Approval and admission are separate; no action runs automatically.
+                        </p>
+                      </div>
+                      {(failureRecoveries[task.id] ?? []).length === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void assessFailure(task)}
+                          disabled={busy}
+                          className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-100 disabled:opacity-50"
+                        >
+                          Analyze failure
+                        </button>
+                      )}
+                    </div>
+                    {(failureRecoveries[task.id] ?? []).map((recovery) => (
+                      <article key={recovery.id} className="space-y-2 rounded-md bg-black/20 p-2.5">
+                        <p className="text-[11px] font-mono text-slate-200">
+                          {recovery.classification.replaceAll("_", " ")} · {recovery.status}
+                          {" · recommended: "}{recovery.recommended_action.replaceAll("_", " ")}
+                        </p>
+                        <p className="text-[10px] text-slate-400">
+                          Evidence: job {recovery.source_job_id}
+                          {recovery.source_execution_id ? ` · execution ${recovery.source_execution_id}` : ""}
+                          {" · fingerprint "}{recovery.failure_fingerprint.slice(0, 12)}
+                        </p>
+                        <div className="space-y-1">
+                          {recovery.options.map((option) => (
+                            <p key={option.action} className="text-[10px] text-slate-300">
+                              {option.available ? "Available" : "Blocked"} · {option.action.replaceAll("_", " ")}
+                              {option.requires_approval ? " · approval required" : ""}
+                              {" — "}{option.explanation}
+                            </p>
+                          ))}
+                        </div>
+                        {recovery.replacement_agents.length > 0 && (
+                          <p className="text-[10px] text-slate-400">
+                            Replacement candidates: {recovery.replacement_agents.map((candidate) =>
+                              `${candidate.agent_id} v${candidate.registry_version}`
+                            ).join(", ")}
+                          </p>
+                        )}
+                        {recovery.status === "proposed" && (
+                          <div className="flex flex-wrap gap-2">
+                            {recovery.options
+                              .filter((option) => option.available && option.requires_approval)
+                              .map((option) => (
+                                <button
+                                  key={option.action}
+                                  type="button"
+                                  onClick={() => void decideRecovery(recovery, "approve", option.action)}
+                                  disabled={busy}
+                                  className="rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[10px] text-emerald-100 disabled:opacity-50"
+                                >
+                                  Approve {option.action.replaceAll("_", " ")}
+                                </button>
+                              ))}
+                            <button
+                              type="button"
+                              onClick={() => void decideRecovery(recovery, "reject", recovery.recommended_action)}
+                              disabled={busy}
+                              className="rounded-lg border border-rose-400/40 bg-rose-500/10 px-2.5 py-1 text-[10px] text-rose-200 disabled:opacity-50"
+                            >
+                              Reject recovery
+                            </button>
+                          </div>
+                        )}
+                        {recovery.status === "approved" && (
+                          <button
+                            type="button"
+                            onClick={() => void admitRecovery(recovery)}
+                            disabled={busy}
+                            className="rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[10px] text-cyan-100 disabled:opacity-50"
+                          >
+                            Admit as revised plan proposal
+                          </button>
+                        )}
+                        {recovery.status === "admitted" && recovery.admitted_task_id && (
+                          <p className="text-[10px] text-cyan-200">
+                            Revised plan proposal created for task {recovery.admitted_task_id}; review it separately below.
+                          </p>
+                        )}
+                      </article>
+                    ))}
+                  </section>
+                )}
                 {taskMemoryContexts.length > 0 && (
                   <details className="rounded-lg border border-violet-400/20 bg-violet-500/5 px-3 py-2">
                     <summary className="cursor-pointer text-[11px] font-mono text-violet-200">
@@ -848,6 +1219,7 @@ export function AgentsView() {
                         <article key={context.memory_id} className="rounded-md bg-black/20 px-2.5 py-2">
                           <p className="text-[10px] font-mono uppercase text-slate-400">
                             {context.memory_type} · {context.memory_scope}
+                            {context.shared_from_agent_id ? ` · shared from ${context.shared_from_agent_id}` : ""}
                             {" · "}{context.used ? "provided to planner" : "not used"}
                             {" · "}{context.available ? "currently available" : "no longer available"}
                           </p>

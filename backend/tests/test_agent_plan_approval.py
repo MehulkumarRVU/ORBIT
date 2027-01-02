@@ -14,13 +14,24 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
-from app.agents.decomposition import build_decomposition_plan
+from app.agents.decomposition import TaskDecompositionError, build_decomposition_plan
 from app.agents.plan_approval import (
     PlanApprovalError,
     decide_decomposition_plan,
     persist_proposed_plan_approval,
 )
 from app.agents.plan_execution import decomposition_execution_status
+from app.agents.recovery import (
+    AgentRecoveryError,
+    admit_recovery,
+    assess_failure,
+    decide_recovery,
+)
+from app.agents.replanning import (
+    PlanReplanningError,
+    _change_summary,
+    propose_decomposition_revision,
+)
 from app.agents.registry import (
     DEFAULT_AGENT_DEFINITIONS,
     KNOWN_CAPABILITIES,
@@ -40,6 +51,7 @@ from app.models.entities import (
     AgentExecution,
     AgentPlanApproval,
     AgentPlanEvent,
+    AgentPlanRevision,
     AgentTask,
     AgentParentResume,
     AgentDelegationJobClaim,
@@ -110,6 +122,121 @@ def _manual_child_router():
             ))
 
     return LocalRouter()
+
+
+def _revision_router(text: str):
+    class RevisionRouter:
+        calls = 0
+        last_messages = None
+
+        async def generate_with_offline_fallback(self, messages, **_options):
+            self.calls += 1
+            self.last_messages = messages
+            return SimpleNamespace(result=SimpleNamespace(text=text))
+
+    return RevisionRouter()
+
+
+def _revision_proposal(*, capability: str = "tool.category.developer") -> str:
+    return json.dumps([{
+        "id": "continue",
+        "description": "Implement the bounded code change using verified findings.",
+        "required_capabilities": [capability],
+        "task_type": "coding",
+        "depends_on": [],
+        "expected_output": "A bounded implementation based on verified findings.",
+    }])
+
+
+def _create_failed_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    owner_id: str = "replan-owner",
+    error_classification: str = "delegated_child_failed",
+):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    engine, factory = _db(tmp_path)
+    with factory() as db:
+        task, approval = _create_proposed(db, owner_id=owner_id)
+        db.add(DailyPolicyLimit(
+            action_type="agent_delegate", max_per_day=10, used_today=0,
+            quota_date=utcnow().date().isoformat(), enabled=True,
+        ))
+        db.commit()
+        _decide(db, task, task.decomposition_fingerprint)
+        JobService(db, max_pending=10).create_agent_execution(
+            owner_id=task.owner_id,
+            task_id=task.id,
+            approval_ids=[],
+            idempotency_key=f"replan-source-{task.id[:12]}",
+        )
+
+    def fail_child(_self, *_args, **_kwargs):
+        raise JobExecutionError(error_classification, "Child execution failed.")
+
+    monkeypatch.setattr(JobWorker, "_execute_delegated_child_task", fail_child)
+    worker = JobWorker(factory, lease_seconds=120, agent_registry=get_agent_registry())
+    assert asyncio.run(worker.process_once()) is True
+    assert asyncio.run(worker.process_once()) is True
+    assert asyncio.run(worker.process_once()) is False
+    with factory() as db:
+        task = db.get(AgentTask, task.id)
+        assert task is not None and task.status == "cancelled"
+        assert db.get(AgentPlanApproval, approval.id) is not None
+        task_id = task.id
+        fingerprint = task.decomposition_fingerprint
+    return engine, factory, task_id, fingerprint
+
+
+def _create_partially_completed_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    engine, factory = _db(tmp_path)
+    with factory() as db:
+        task, approval = _create_proposed(db, owner_id="replan-results-owner")
+        db.add(DailyPolicyLimit(
+            action_type="agent_delegate", max_per_day=10, used_today=0,
+            quota_date=utcnow().date().isoformat(), enabled=True,
+        ))
+        db.commit()
+        _decide(db, task, task.decomposition_fingerprint)
+        JobService(db, max_pending=10).create_agent_execution(
+            owner_id=task.owner_id,
+            task_id=task.id,
+            approval_ids=[],
+            idempotency_key=f"replan-results-{task.id[:12]}",
+        )
+
+    worker = JobWorker(factory, lease_seconds=120, agent_registry=get_agent_registry())
+    monkeypatch.setattr("app.jobs.worker.get_router", _manual_child_router)
+    assert asyncio.run(worker.process_once()) is True
+    with factory() as db:
+        edges = list(db.scalars(select(AgentDelegation).where(
+            AgentDelegation.owner_id == task.owner_id,
+        ).order_by(AgentDelegation.child_ordinal)).all())
+        second_task_id = edges[1].child_task_id
+
+    execute_child = JobWorker._execute_delegated_child_task
+
+    def fail_second(self, payload, session_factory, fence, authorization):
+        if authorization.task_id == second_task_id:
+            raise JobExecutionError("delegated_child_failed", "Child execution failed.")
+        return execute_child(self, payload, session_factory, fence, authorization)
+
+    monkeypatch.setattr(JobWorker, "_execute_delegated_child_task", fail_second)
+    assert asyncio.run(worker.process_once()) is True
+    assert asyncio.run(worker.process_once()) is True
+    assert asyncio.run(worker.process_once()) is False
+    with factory() as db:
+        source = db.get(AgentTask, task.id)
+        assert source is not None and source.status in {"failed", "cancelled"}
+        edges = list(db.scalars(select(AgentDelegation).where(
+            AgentDelegation.owner_id == task.owner_id,
+        ).order_by(AgentDelegation.child_ordinal)).all())
+        first_child = db.get(AgentTask, edges[0].child_task_id)
+        assert first_child is not None and first_child.status == "completed"
+        task_id = source.id
+        fingerprint = source.decomposition_fingerprint
+    return engine, factory, task_id, fingerprint, edges[0].child_task_id
 
 
 def test_approval_is_explicit_and_does_not_create_children_or_jobs(tmp_path: Path) -> None:
@@ -606,6 +733,533 @@ def test_failed_plan_child_cancels_dependents_and_never_resumes_parent(
             )) == 1
     finally:
         engine.dispose()
+
+
+def test_replan_proposal_preserves_verified_results_and_reuses_explicit_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint, completed_child_id = _create_partially_completed_plan(
+        tmp_path, monkeypatch
+    )
+    router = _revision_router(_revision_proposal())
+    try:
+        with factory() as db:
+            revision_task = asyncio.run(propose_decomposition_revision(
+                db,
+                router,
+                task_id=source_id,
+                owner_id="replan-results-owner",
+                plan_fingerprint=fingerprint,
+                request_key="replan-results-request-01",
+                reason="The implementation subtask failed; continue from verified research.",
+                registry=get_agent_registry(),
+            ))
+            assert revision_task.decomposition_status == "proposed"
+            assert revision_task.status == "planned"
+            assert completed_child_id in revision_task.objective
+            revision = db.scalar(select(AgentPlanRevision).where(
+                AgentPlanRevision.revision_task_id == revision_task.id,
+            ))
+            assert revision is not None
+            assert revision.status == "proposed"
+            assert revision.revision_number == 1
+            assert revision.parent_task_id == source_id
+            assert revision.parent_plan_fingerprint == fingerprint
+            change_summary = json.loads(revision.change_summary_json)
+            assert len(change_summary["retained"]) == 1
+            assert len(json.loads(revision_task.decomposition_json)["tasks"]) == 1
+            revision_status = decomposition_execution_status(
+                db, task_id=revision_task.id, owner_id="replan-results-owner"
+            )
+            assert revision_status["revision_number"] == 1
+            assert revision_status["parent_task_id"] == source_id
+            assert db.scalar(select(AgentPlanEvent.id).where(
+                AgentPlanEvent.approval_id == db.scalar(select(AgentPlanApproval.id).where(
+                    AgentPlanApproval.root_task_id == source_id,
+                )),
+                AgentPlanEvent.event_type == "replan_proposed",
+            )) is not None
+            assert db.scalar(select(AgentDelegationRequest.id).where(
+                AgentDelegationRequest.parent_task_id == revision_task.id,
+            )) is None
+            repeated_after_admission = asyncio.run(propose_decomposition_revision(
+                db,
+                router,
+                task_id=source_id,
+                owner_id="replan-results-owner",
+                plan_fingerprint=fingerprint,
+                request_key="replan-results-request-01",
+                reason="The implementation subtask failed; continue from verified research.",
+                registry=get_agent_registry(),
+            ))
+            assert repeated_after_admission.id == revision_task.id
+            assert router.calls == 1
+            assert db.scalar(select(BackgroundJob.id).where(
+                BackgroundJob.resource_key == revision_task.id,
+            )) is None
+
+            completed_child = db.get(AgentTask, completed_child_id)
+            assert completed_child is not None
+            completed_steps = completed_child.steps_json
+            completed_child.steps_json = '[{"id":1,"status":"completed","output":"changed after proposal"}]'
+            db.commit()
+            with pytest.raises(PlanApprovalError, match="provenance"):
+                _decide(db, revision_task, revision_task.decomposition_fingerprint)
+            completed_child.steps_json = completed_steps
+            db.commit()
+
+            persisted_revision_plan = revision_task.decomposition_json
+            revision_task.decomposition_json = "{}"
+            db.commit()
+            with pytest.raises(PlanApprovalError):
+                _decide(db, revision_task, revision_task.decomposition_fingerprint)
+            revision_task.decomposition_json = persisted_revision_plan
+            db.commit()
+
+            repeated = asyncio.run(propose_decomposition_revision(
+                db,
+                router,
+                task_id=source_id,
+                owner_id="replan-results-owner",
+                plan_fingerprint=fingerprint,
+                request_key="replan-results-request-01",
+                reason="The implementation subtask failed; continue from verified research.",
+                registry=get_agent_registry(),
+            ))
+            assert repeated.id == revision_task.id
+            assert router.calls == 1
+
+            approved = _decide(db, revision_task, revision_task.decomposition_fingerprint)
+            assert approved.status == "approved"
+            assert db.get(AgentPlanRevision, revision.id).status == "approved"
+            assert db.scalar(select(BackgroundJob.id).where(
+                BackgroundJob.resource_key == revision_task.id,
+            )) is None
+            revision_job = JobService(db, max_pending=10).create_agent_execution(
+                owner_id="replan-results-owner",
+                task_id=revision_task.id,
+                approval_ids=[],
+                idempotency_key="admit-revised-plan-0001",
+            )
+            assert revision_job.state == "queued"
+            assert db.scalar(select(AgentDelegationRequest.id).where(
+                AgentDelegationRequest.parent_task_id == revision_task.id,
+            )) is None
+    finally:
+        engine.dispose()
+
+
+def test_replan_rejects_wrong_owner_stale_fingerprint_and_tampered_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint, completed_child_id = _create_partially_completed_plan(
+        tmp_path, monkeypatch
+    )
+    router = _revision_router(_revision_proposal())
+    try:
+        with factory() as db:
+            with pytest.raises(PlanReplanningError):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="other-owner",
+                    plan_fingerprint=fingerprint, request_key="wrong-owner-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            with pytest.raises(PlanReplanningError, match="terminal"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="replan-results-owner",
+                    plan_fingerprint="0" * 64, request_key="stale-fingerprint-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            child = db.get(AgentTask, completed_child_id)
+            assert child is not None
+            child.steps_json = '[{"id":1,"status":"completed","output":"tampered"}]'
+            db.commit()
+            with pytest.raises(PlanReplanningError, match="provenance"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="replan-results-owner",
+                    plan_fingerprint=fingerprint, request_key="tampered-result-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            assert router.calls == 0
+            source = db.get(AgentTask, source_id)
+            assert source is not None
+            original_plan = source.decomposition_json
+            source.decomposition_json = "{}"
+            db.commit()
+            with pytest.raises(PlanReplanningError, match="stale"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="replan-results-owner",
+                    plan_fingerprint=fingerprint, request_key="modified-plan-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            source.decomposition_json = original_plan
+            source.privacy_ceiling = "cloud_allowed"
+            db.commit()
+            with pytest.raises(PlanReplanningError, match="stale"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="replan-results-owner",
+                    plan_fingerprint=fingerprint, request_key="privacy-drift-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+    finally:
+        engine.dispose()
+
+
+def test_replan_fails_closed_for_emergency_stop_registry_drift_and_uncertain_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint = _create_failed_plan(tmp_path, monkeypatch)
+    router = _revision_router(_revision_proposal())
+    try:
+        with factory() as db:
+            trigger_emergency_stop(db, "stop revisions", "replan test")
+            with pytest.raises(PlanReplanningError, match="SecurityAuthority"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="replan-owner",
+                    plan_fingerprint=fingerprint, request_key="emergency-stop-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            assert db.scalar(select(func.count()).select_from(AgentPlanRevision)) == 0
+    finally:
+        engine.dispose()
+
+    engine, factory, source_id, fingerprint = _create_failed_plan(
+        tmp_path / "registry", monkeypatch, owner_id="registry-replan-owner"
+    )
+    try:
+        changed_registry = AgentRegistry(tuple(
+            replace(item, version=item.version + 1)
+            if item.agent_id == "orbit.coordinator"
+            else item
+            for item in DEFAULT_AGENT_DEFINITIONS
+        ))
+        with factory() as db:
+            with pytest.raises(PlanReplanningError, match="stale"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="registry-replan-owner",
+                    plan_fingerprint=fingerprint, request_key="registry-drift-key",
+                    reason="Continue the incomplete work.", registry=changed_registry,
+                ))
+            assert db.scalar(select(func.count()).select_from(AgentPlanRevision)) == 0
+    finally:
+        engine.dispose()
+
+    engine, factory, source_id, fingerprint = _create_failed_plan(
+        tmp_path / "uncertain", monkeypatch,
+        owner_id="uncertain-replan-owner",
+        error_classification="delegated_execution_uncertain",
+    )
+    try:
+        with factory() as db:
+            with pytest.raises(PlanReplanningError, match="uncertain"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="uncertain-replan-owner",
+                    plan_fingerprint=fingerprint, request_key="uncertain-outcome-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            assert db.scalar(select(func.count()).select_from(AgentPlanRevision)) == 0
+    finally:
+        engine.dispose()
+
+
+def test_replan_revalidates_emergency_stop_after_provider_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint = _create_failed_plan(
+        tmp_path, monkeypatch, owner_id="concurrent-stop-replan-owner"
+    )
+
+    class EmergencyStopRouter:
+        calls = 0
+
+        async def generate_with_offline_fallback(self, _messages, **_options):
+            self.calls += 1
+            with factory() as stop_db:
+                trigger_emergency_stop(stop_db, "stop during replan", "concurrency test")
+            return SimpleNamespace(result=SimpleNamespace(text=_revision_proposal()))
+
+    router = EmergencyStopRouter()
+    try:
+        with factory() as db:
+            with pytest.raises(PlanReplanningError, match="SecurityAuthority"):
+                asyncio.run(propose_decomposition_revision(
+                    db,
+                    router,
+                    task_id=source_id,
+                    owner_id="concurrent-stop-replan-owner",
+                    plan_fingerprint=fingerprint,
+                    request_key="concurrent-stop-replan-01",
+                    reason="Continue the incomplete work.",
+                    registry=get_agent_registry(),
+                ))
+            assert router.calls == 1
+            reservation = db.scalar(select(AgentPlanRevision).where(
+                AgentPlanRevision.parent_task_id == source_id,
+            ))
+            assert reservation is not None
+            assert reservation.status == "failed"
+            assert reservation.revision_task_id is None
+    finally:
+        engine.dispose()
+
+
+def test_recovery_requires_explicit_approval_and_reuses_m43_plan_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint = _create_failed_plan(
+        tmp_path, monkeypatch, owner_id="admitted-recovery-owner"
+    )
+    router = _revision_router(_revision_proposal())
+    try:
+        with factory() as db:
+            recovery = assess_failure(
+                db,
+                task_id=source_id,
+                owner_id="admitted-recovery-owner",
+                registry=get_agent_registry(),
+            )
+            assert recovery.recommended_action == "replan"
+            assert recovery.status == "proposed"
+            with pytest.raises(AgentRecoveryError, match="explicit approval"):
+                asyncio.run(admit_recovery(
+                    db,
+                    router,
+                    recovery_id=recovery.id,
+                    owner_id="admitted-recovery-owner",
+                    registry=get_agent_registry(),
+                ))
+            approved = decide_recovery(
+                db,
+                recovery_id=recovery.id,
+                owner_id="admitted-recovery-owner",
+                decision="approve",
+                action="replan",
+                registry=get_agent_registry(),
+            )
+            assert approved["status"] == "approved"
+            assert approved["admitted_task_id"] is None
+            admitted = asyncio.run(admit_recovery(
+                db,
+                router,
+                recovery_id=recovery.id,
+                owner_id="admitted-recovery-owner",
+                registry=get_agent_registry(),
+            ))
+            assert admitted["status"] == "admitted"
+            assert admitted["admitted_task_id"] is not None
+            assert router.calls == 1
+            assert db.scalar(select(AgentDelegationRequest.id).where(
+                AgentDelegationRequest.parent_task_id == admitted["admitted_task_id"],
+            )) is None
+            assert db.scalar(select(BackgroundJob.id).where(
+                BackgroundJob.resource_key == admitted["admitted_task_id"],
+            )) is None
+            repeated = asyncio.run(admit_recovery(
+                db,
+                router,
+                recovery_id=recovery.id,
+                owner_id="admitted-recovery-owner",
+                registry=get_agent_registry(),
+            ))
+            assert repeated["admitted_task_id"] == admitted["admitted_task_id"]
+            assert router.calls == 1
+    finally:
+        engine.dispose()
+
+
+def test_emergency_stop_between_recovery_approval_and_admission_blocks_replanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, _fingerprint = _create_failed_plan(
+        tmp_path, monkeypatch, owner_id="recovery-stop-owner"
+    )
+    router = _revision_router(_revision_proposal())
+    try:
+        with factory() as db:
+            recovery = assess_failure(
+                db,
+                task_id=source_id,
+                owner_id="recovery-stop-owner",
+                registry=get_agent_registry(),
+            )
+            decide_recovery(
+                db,
+                recovery_id=recovery.id,
+                owner_id="recovery-stop-owner",
+                decision="approve",
+                action="replan",
+                registry=get_agent_registry(),
+            )
+            trigger_emergency_stop(db, "stop between recovery gates", "recovery test")
+            with pytest.raises(AgentRecoveryError, match="SecurityAuthority"):
+                asyncio.run(admit_recovery(
+                    db,
+                    router,
+                    recovery_id=recovery.id,
+                    owner_id="recovery-stop-owner",
+                    registry=get_agent_registry(),
+                ))
+            assert router.calls == 0
+            assert db.scalar(select(AgentPlanRevision.id).where(
+                AgentPlanRevision.parent_task_id == source_id,
+            )) is None
+    finally:
+        engine.dispose()
+
+
+def test_recovery_admission_respects_the_m43_revision_loop_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint = _create_failed_plan(
+        tmp_path, monkeypatch, owner_id="recovery-loop-owner"
+    )
+    try:
+        with factory() as db:
+            source = db.get(AgentTask, source_id)
+            approval = db.scalar(select(AgentPlanApproval).where(
+                AgentPlanApproval.owner_id == "recovery-loop-owner",
+                AgentPlanApproval.root_task_id == source_id,
+            ))
+            assert source is not None and approval is not None
+            for number in range(1, 4):
+                db.add(AgentPlanRevision(
+                    id=str(uuid4()),
+                    owner_id="recovery-loop-owner",
+                    chain_root_task_id=source_id,
+                    parent_task_id=source_id,
+                    parent_objective_fingerprint="a" * 64,
+                    parent_approval_id=approval.id,
+                    revision_task_id=None,
+                    revision_number=number,
+                    request_key=f"recovery-loop-reservation-{number}",
+                    request_fingerprint="b" * 64,
+                    parent_plan_fingerprint=fingerprint,
+                    plan_fingerprint="",
+                    verified_result_manifest_fingerprint="c" * 64,
+                    revision_context_fingerprint="d" * 64,
+                    deadline_at=utcnow() + timedelta(minutes=30),
+                    reason="A bounded prior recovery attempt.",
+                    status="failed",
+                ))
+            db.commit()
+            assessment = assess_failure(
+                db,
+                task_id=source_id,
+                owner_id="recovery-loop-owner",
+                registry=get_agent_registry(),
+            )
+            options = {item["action"]: item for item in json.loads(assessment.options_json)}
+            assert options["replan"]["available"] is False
+            assert options["corrective_task"]["available"] is False
+            assert assessment.recommended_action == "human_intervention"
+    finally:
+        engine.dispose()
+
+
+def test_replan_rejects_permission_privacy_and_deadline_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint = _create_failed_plan(
+        tmp_path, monkeypatch, owner_id="policy-replan-owner"
+    )
+    router = _revision_router(_revision_proposal())
+    try:
+        changed_registry = AgentRegistry(tuple(
+            replace(
+                item,
+                capabilities=frozenset({"task.plan", "tool.category.utility"}),
+                allowed_tool_categories=frozenset({"utility"}),
+            )
+            if item.agent_id == "orbit.coordinator"
+            else item
+            for item in DEFAULT_AGENT_DEFINITIONS
+        ))
+        with factory() as db:
+            with pytest.raises(PlanReplanningError, match="stale"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="policy-replan-owner",
+                    plan_fingerprint=fingerprint, request_key="permission-drift-key",
+                    reason="Continue the incomplete work.", registry=changed_registry,
+                ))
+            source = db.get(AgentTask, source_id)
+            assert source is not None
+            source.privacy_ceiling = "cloud_allowed"
+            db.commit()
+            with pytest.raises(PlanReplanningError, match="stale"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="policy-replan-owner",
+                    plan_fingerprint=fingerprint, request_key="privacy-ceiling-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            source.privacy_ceiling = "local_only"
+            execution = db.get(AgentExecution, source.last_execution_id)
+            assert execution is not None
+            execution.started_at = datetime.now(timezone.utc) - timedelta(hours=2)
+            db.commit()
+            with pytest.raises(PlanReplanningError, match="deadline"):
+                asyncio.run(propose_decomposition_revision(
+                    db, router, task_id=source_id, owner_id="policy-replan-owner",
+                    plan_fingerprint=fingerprint, request_key="expired-deadline-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            assert db.scalar(select(func.count()).select_from(AgentPlanRevision)) == 0
+    finally:
+        engine.dispose()
+
+
+def test_replan_rejects_capability_expansion_and_caps_revision_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory, source_id, fingerprint = _create_failed_plan(tmp_path, monkeypatch)
+    try:
+        with factory() as db:
+            unsafe_router = _revision_router(_revision_proposal(capability="tool.category.unknown"))
+            with pytest.raises(TaskDecompositionError):
+                asyncio.run(propose_decomposition_revision(
+                    db, unsafe_router, task_id=source_id, owner_id="replan-owner",
+                    plan_fingerprint=fingerprint, request_key="unsupported-capability-key",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            valid_router = _revision_router(_revision_proposal())
+            created = []
+            for index in range(2):
+                created.append(asyncio.run(propose_decomposition_revision(
+                    db, valid_router, task_id=source_id, owner_id="replan-owner",
+                    plan_fingerprint=fingerprint, request_key=f"bounded-revision-key-{index:02d}",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                )))
+            assert len({task.id for task in created}) == 2
+            with pytest.raises(PlanReplanningError, match="maximum number"):
+                asyncio.run(propose_decomposition_revision(
+                    db, valid_router, task_id=source_id, owner_id="replan-owner",
+                    plan_fingerprint=fingerprint, request_key="bounded-revision-key-04",
+                    reason="Continue the incomplete work.", registry=get_agent_registry(),
+                ))
+            assert valid_router.calls == 2
+    finally:
+        engine.dispose()
+
+
+def test_revision_diff_reports_added_removed_modified_and_retained_work() -> None:
+    summary = _change_summary(
+        [
+            {"id": "complete-1", "description": "Research the current module."},
+            {"id": "modify-1", "description": "Implement module updates."},
+            {"id": "remove-1", "description": "Deploy to production."},
+        ],
+        [
+            SimpleNamespace(
+                id="updated",
+                description="Implement module updates with regression tests.",
+            ),
+            SimpleNamespace(id="new", description="Write a concise user guide."),
+        ],
+        {"complete-1"},
+    )
+    assert [item["task_id"] for item in summary["retained"]] == ["complete-1"]
+    assert [item["task_id"] for item in summary["modified"]] == ["modify-1"]
+    assert [item["task_id"] for item in summary["removed"]] == ["remove-1"]
+    assert [item["proposal_id"] for item in summary["added"]] == ["new"]
 
 
 def test_plan_mutation_after_admission_stops_all_unstarted_children(tmp_path: Path) -> None:

@@ -181,6 +181,10 @@ def _memory_context_message(memories: list[RetrievedMemory]) -> dict[str, str] |
         {
             "category": item.memory.memory_type,
             "scope": item.memory.memory_scope,
+            "source_agent_id": item.shared_from_agent_id or (
+                item.memory.agent_id if item.memory.memory_scope == "agent" else None
+            ),
+            "sharing_scope": "planning_context" if item.share_grant_id is not None else None,
             "context": item.context_text,
         }
         for item in memories
@@ -303,6 +307,7 @@ class AgentOrchestrator:
             )),
             privacy_ceiling=effective.privacy_ceiling,
             memory_access=definition.memory_access,
+            registry=self.registry,
         )
         memory_manifest = memory_service.context_manifest(retrieved_memories)
         memory_message = _memory_context_message(retrieved_memories)
@@ -329,6 +334,8 @@ class AgentOrchestrator:
             agent_id=definition.agent_id,
             privacy_ceiling=effective.privacy_ceiling,
             memory_access=definition.memory_access,
+            registry=self.registry,
+            provider_dispatch=True,
         )
         routed = await self.router.generate_with_offline_fallback(
             messages,
@@ -351,6 +358,8 @@ class AgentOrchestrator:
                 agent_id=definition.agent_id,
                 privacy_ceiling=effective.privacy_ceiling,
                 memory_access=definition.memory_access,
+                registry=self.registry,
+                provider_dispatch=True,
             )
             decomposition_messages = decomposition_prompt(objective)
             if memory_message is not None:
@@ -367,6 +376,7 @@ class AgentOrchestrator:
                 agent_id=definition.agent_id,
                 privacy_ceiling=effective.privacy_ceiling,
                 memory_access=definition.memory_access,
+                registry=self.registry,
             )
             decomposition, decomposition_fingerprint = build_decomposition_plan(
                 self.db,
@@ -387,6 +397,7 @@ class AgentOrchestrator:
             agent_id=definition.agent_id,
             privacy_ceiling=effective.privacy_ceiling,
             memory_access=definition.memory_access,
+            registry=self.registry,
         )
 
         # Approval requirements come from SecurityAuthority, never model output.
@@ -547,6 +558,7 @@ class AgentOrchestrator:
             )),
             privacy_ceiling=authorization.privacy_ceiling,
             memory_access=effective_memory_access,
+            registry=self.registry,
         )
         memory_manifest = memory_service.context_manifest(retrieved_memories)
         memory_message = _memory_context_message(retrieved_memories)
@@ -577,6 +589,8 @@ class AgentOrchestrator:
             agent_id=definition.agent_id,
             privacy_ceiling=authorization.privacy_ceiling,
             memory_access=effective_memory_access,
+            registry=self.registry,
+            provider_dispatch=True,
         )
         routed = await self.router.generate_with_offline_fallback(
             messages,
@@ -599,6 +613,7 @@ class AgentOrchestrator:
             agent_id=definition.agent_id,
             privacy_ceiling=authorization.privacy_ceiling,
             memory_access=effective_memory_access,
+            registry=self.registry,
         )
         planned = _extract_json_array(routed.result.text) if routed.result.text else None
         if not planned:
@@ -631,6 +646,7 @@ class AgentOrchestrator:
                 agent_id=definition.agent_id,
                 privacy_ceiling=authorization.privacy_ceiling,
                 memory_access=effective_memory_access,
+                registry=self.registry,
             )
             now = datetime.now(timezone.utc)
             live_job = db.scalar(select(BackgroundJob.id).where(
@@ -845,6 +861,7 @@ class AgentOrchestrator:
             agent_id=definition.agent_id,
             privacy_ceiling=effective.privacy_ceiling,
             memory_access=effective_memory_access,
+            registry=self.registry,
         )
 
         steps = json.loads(task.steps_json or "[]")

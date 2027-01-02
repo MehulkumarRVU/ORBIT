@@ -163,6 +163,8 @@ export interface AgentMemoryContext {
   memory_type: MemoryCategory;
   memory_scope: MemoryScope;
   agent_id: string | null;
+  shared_from_agent_id: string | null;
+  share_grant_id: string | null;
   source_task_id: string | null;
   source_conversation_id: string | null;
   source_message_id: string | null;
@@ -171,6 +173,20 @@ export interface AgentMemoryContext {
   used: boolean;
   available: boolean;
   content_preview: string | null;
+}
+
+export interface AgentMemoryShareGrant {
+  id: string;
+  memory_id: string;
+  source_agent_id: string;
+  recipient_agent_id: string;
+  permitted_scope: "planning_context";
+  source_registry_version: number;
+  recipient_registry_version: number;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  status: "active" | "expired" | "revoked" | "stale" | "unavailable";
 }
 
 export interface AgentDefinition {
@@ -263,7 +279,76 @@ export interface DecompositionPlanExecution {
     | "blocked";
   current_subtask_id: string | null;
   safe_failure_explanation: string | null;
+  revision_number: number | null;
+  parent_task_id: string | null;
+  replan_reason: string | null;
+  change_summary: {
+    added: Array<{ proposal_id: string; description: string }>;
+    removed: Array<{ task_id: string; description: string }>;
+    modified: Array<{ task_id: string; previous: string; proposed: string }>;
+    retained: Array<{ task_id: string; description: string }>;
+  } | null;
   tasks: DecompositionPlanExecutionTask[];
+}
+
+export type AgentRecoveryAction =
+  | "retry"
+  | "replacement_agent"
+  | "corrective_task"
+  | "replan"
+  | "human_intervention";
+
+export interface AgentFailureRecoveryOption {
+  action: AgentRecoveryAction;
+  available: boolean;
+  requires_approval: boolean;
+  explanation: string;
+}
+
+export interface AgentFailureRecovery {
+  id: string;
+  owner_id: string;
+  task_id: string;
+  plan_root_task_id: string | null;
+  source_job_id: string;
+  source_execution_id: string | null;
+  failure_fingerprint: string;
+  classification:
+    | "recoverable_application_failure"
+    | "agent_provider_unavailability"
+    | "permission_policy_rejection"
+    | "dependency_failure"
+    | "expired_execution_or_claim"
+    | "cancellation"
+    | "uncertain_external_side_effect";
+  recommended_action: AgentRecoveryAction;
+  evidence: Record<string, unknown>;
+  options: AgentFailureRecoveryOption[];
+  replacement_agents: Array<{
+    agent_id: string;
+    registry_version: number;
+    definition_fingerprint: string;
+    effective_capabilities: string[];
+    privacy_ceiling: string;
+    explanation: string;
+  }>;
+  source_agent_id: string;
+  source_registry_version: number;
+  source_definition_fingerprint: string;
+  privacy_ceiling: "local_only" | "cloud_allowed";
+  source_plan_fingerprint: string;
+  status: "proposed" | "approved" | "rejected" | "admitted" | "expired" | "blocked";
+  approved_action: string;
+  admitted_task_id: string | null;
+  expires_at: string;
+  created_at: string;
+  decided_at: string | null;
+  history: Array<{
+    id: string;
+    event_type: string;
+    detail: Record<string, unknown>;
+    created_at: string;
+  }>;
 }
 
 export interface EmailDraft {

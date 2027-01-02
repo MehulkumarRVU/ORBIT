@@ -168,6 +168,54 @@ describe("ORBIT Desktop API Client", () => {
     expect((fetchMock.mock.calls[0] as [string, RequestInit])[1].method).toBeUndefined();
   });
 
+  it("creates a revision proposal without approving or admitting it", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ id: "revision-task" }));
+    vi.stubGlobal("fetch", fetchMock);
+    await orbitApi.proposeAgentPlanRevision(
+      "source/1",
+      "f".repeat(64),
+      "replan-source-1-request",
+      "The second subtask failed."
+    );
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain("/agent/tasks/source%2F1/decomposition/replan");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({
+      plan_fingerprint: "f".repeat(64),
+      request_key: "replan-source-1-request",
+      reason: "The second subtask failed.",
+    });
+  });
+
+  it("keeps failure assessment, explicit recovery approval, and admission separate", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ id: "recovery-1", status: "proposed" }))
+      .mockResolvedValueOnce(jsonResponse([{ id: "recovery-1", status: "proposed" }]))
+      .mockResolvedValueOnce(jsonResponse({ id: "recovery-1", status: "approved" }))
+      .mockResolvedValueOnce(jsonResponse({ id: "recovery-1", status: "admitted" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await orbitApi.assessAgentFailure("task/1");
+    expect(fetchMock.mock.calls[0][0]).toContain("/agent/tasks/task%2F1/recoveries/assess");
+    expect((fetchMock.mock.calls[0] as [string, RequestInit])[1].method).toBe("POST");
+
+    await orbitApi.getAgentFailureRecoveries("task/1");
+    expect(fetchMock.mock.calls[1][0]).toContain("/agent/tasks/task%2F1/recoveries");
+
+    await orbitApi.decideAgentFailureRecovery("recovery/1", "approve", "replan");
+    const [decisionUrl, decisionInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(decisionUrl).toContain("/agent/recoveries/recovery%2F1/decision");
+    expect(JSON.parse(decisionInit.body as string)).toEqual({
+      decision: "approve",
+      action: "replan",
+    });
+
+    await orbitApi.admitAgentFailureRecovery("recovery/1");
+    expect(fetchMock.mock.calls[3][0]).toContain("/agent/recoveries/recovery%2F1/admit");
+    expect((fetchMock.mock.calls[3] as [string, RequestInit])[1].method).toBe("POST");
+  });
+
   it("uses scoped memory creation, revocation, and owner-authorized agent context routes", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
     vi.stubGlobal("fetch", fetchMock);
@@ -194,5 +242,23 @@ describe("ORBIT Desktop API Client", () => {
 
     await orbitApi.getAgentTaskMemoryContext("task/1");
     expect(fetchMock.mock.calls[2][0]).toContain("/agent/tasks/task%2F1/memory-context");
+
+    await orbitApi.createAgentMemoryShare({
+      memory_id: "memory-1",
+      recipient_agent_id: "orbit.researcher",
+      permitted_scope: "planning_context",
+      expires_at: "2030-01-01T00:00:00Z",
+    });
+    expect(fetchMock.mock.calls[3][0]).toContain("/memory/shares");
+    expect(JSON.parse((fetchMock.mock.calls[3] as [string, RequestInit])[1].body as string)).toMatchObject({
+      memory_id: "memory-1",
+      recipient_agent_id: "orbit.researcher",
+      permitted_scope: "planning_context",
+    });
+
+    await orbitApi.listAgentMemoryShares();
+    expect(fetchMock.mock.calls[4][0]).toContain("/memory/shares");
+    await orbitApi.revokeAgentMemoryShare("grant/1");
+    expect(fetchMock.mock.calls[5][0]).toContain("/memory/shares/grant%2F1/revoke");
   });
 });

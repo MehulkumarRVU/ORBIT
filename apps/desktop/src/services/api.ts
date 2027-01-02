@@ -1,7 +1,10 @@
 import type {
   AgentTask,
+  AgentFailureRecovery,
+  AgentRecoveryAction,
   AgentDefinition,
   AgentMemoryContext,
+  AgentMemoryShareGrant,
   ApprovalRequest,
   DecompositionPlanExecution,
   ApprovalRequestInput,
@@ -196,6 +199,18 @@ export const orbitApi = {
     request<MemoryItem>(`/memory/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
   revokeMemory: (id: string) =>
     request<MemoryItem>(`/memory/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
+  listAgentMemoryShares: () => request<AgentMemoryShareGrant[]>("/memory/shares"),
+  createAgentMemoryShare: (payload: {
+    memory_id: string;
+    recipient_agent_id: string;
+    permitted_scope: "planning_context";
+    expires_at: string;
+  }) => request<AgentMemoryShareGrant>("/memory/shares", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  }),
+  revokeAgentMemoryShare: (id: string) =>
+    request<AgentMemoryShareGrant>(`/memory/shares/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
   deleteMemory: (id: string) => request(`/memory/${id}`, { method: "DELETE" }),
 
   // Tools & Agents
@@ -232,9 +247,46 @@ export const orbitApi = {
       method: "POST",
       body: JSON.stringify({ plan_fingerprint: planFingerprint, decision }),
     }),
+  proposeAgentPlanRevision: (
+    taskId: string,
+    planFingerprint: string,
+    requestKey: string,
+    reason: string
+  ) =>
+    request<AgentTask>(`/agent/tasks/${encodeURIComponent(taskId)}/decomposition/replan`, {
+      method: "POST",
+      body: JSON.stringify({
+        plan_fingerprint: planFingerprint,
+        request_key: requestKey,
+        reason,
+      }),
+    }),
   getAgentPlanExecutionStatus: (taskId: string) =>
     request<DecompositionPlanExecution>(
       `/agent/tasks/${encodeURIComponent(taskId)}/decomposition/status`
+    ),
+  assessAgentFailure: (taskId: string) =>
+    request<AgentFailureRecovery>(
+      `/agent/tasks/${encodeURIComponent(taskId)}/recoveries/assess`,
+      { method: "POST" }
+    ),
+  getAgentFailureRecoveries: (taskId: string) =>
+    request<AgentFailureRecovery[]>(
+      `/agent/tasks/${encodeURIComponent(taskId)}/recoveries`
+    ),
+  decideAgentFailureRecovery: (
+    recoveryId: string,
+    decision: "approve" | "reject",
+    action: AgentRecoveryAction
+  ) =>
+    request<AgentFailureRecovery>(`/agent/recoveries/${encodeURIComponent(recoveryId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision, action }),
+    }),
+  admitAgentFailureRecovery: (recoveryId: string) =>
+    request<AgentFailureRecovery>(
+      `/agent/recoveries/${encodeURIComponent(recoveryId)}/admit`,
+      { method: "POST" }
     ),
   createAgentExecutionJob: (taskId: string, idempotencyKey: string) =>
     request<{ id: string; state: string }>("/jobs", {

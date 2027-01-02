@@ -109,6 +109,39 @@ class Memory(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
+class AgentMemoryShareGrant(Base):
+    """Owner-authorized, recipient-specific access to one immutable agent memory value."""
+
+    __tablename__ = "agent_memory_share_grants"
+    __table_args__ = (
+        Index(
+            "ix_agent_memory_shares_owner_recipient_active",
+            "owner_id",
+            "recipient_agent_id",
+            "permitted_scope",
+            "revoked_at",
+            "expires_at",
+        ),
+        Index("ix_agent_memory_shares_owner_memory", "owner_id", "memory_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    source_agent_id: Mapped[str] = mapped_column(String(100), index=True)
+    recipient_agent_id: Mapped[str] = mapped_column(String(100), index=True)
+    memory_id: Mapped[str] = mapped_column(String(36), index=True)
+    memory_content_sha256: Mapped[str] = mapped_column(String(64))
+    memory_is_private: Mapped[bool] = mapped_column(Boolean)
+    permitted_scope: Mapped[str] = mapped_column(String(40), default="planning_context")
+    source_registry_version: Mapped[int] = mapped_column(Integer)
+    source_definition_fingerprint: Mapped[str] = mapped_column(String(64))
+    recipient_registry_version: Mapped[int] = mapped_column(Integer)
+    recipient_definition_fingerprint: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+
+
 class AgentDefinitionVersion(Base):
     """Immutable persisted fingerprint for one controlled agent ID/version."""
 
@@ -211,6 +244,46 @@ class AgentPlanEvent(Base):
     plan_fingerprint: Mapped[str] = mapped_column(String(64))
     event_type: Mapped[str] = mapped_column(String(30))
     detail_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+
+
+class AgentPlanRevision(Base):
+    """Owner-scoped proposal reservation and immutable lineage for one plan revision."""
+
+    __tablename__ = "agent_plan_revisions"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "parent_task_id", "request_key", name="uq_agent_plan_revision_request"),
+        UniqueConstraint("owner_id", "chain_root_task_id", "revision_number", name="uq_agent_plan_revision_version"),
+        Index("ix_agent_plan_revisions_owner_parent", "owner_id", "parent_task_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    chain_root_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    parent_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    parent_objective_fingerprint: Mapped[str] = mapped_column(String(64))
+    parent_approval_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_plan_approvals.id", ondelete="RESTRICT"), index=True
+    )
+    revision_task_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), nullable=True, unique=True
+    )
+    revision_number: Mapped[int] = mapped_column(Integer)
+    request_key: Mapped[str] = mapped_column(String(120))
+    request_fingerprint: Mapped[str] = mapped_column(String(64))
+    parent_plan_fingerprint: Mapped[str] = mapped_column(String(64))
+    plan_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    verified_result_manifest_fingerprint: Mapped[str] = mapped_column(String(64))
+    revision_context_fingerprint: Mapped[str] = mapped_column(String(64))
+    deadline_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    reason: Mapped[str] = mapped_column(Text)
+    change_summary_json: Mapped[str] = mapped_column(Text, default="{}")
+    verified_result_manifest_json: Mapped[str] = mapped_column(Text, default="[]")
+    status: Mapped[str] = mapped_column(String(20), default="generating", index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
 
 
@@ -489,6 +562,72 @@ class BackgroundJobEvent(Base):
     event_type: Mapped[str] = mapped_column(String(60))
     detail: Mapped[str] = mapped_column(String(300), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class AgentFailureRecovery(Base):
+    """Owner-scoped, bounded recovery assessment and explicit admission state."""
+
+    __tablename__ = "agent_failure_recoveries"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_id", "task_id", "failure_fingerprint",
+            name="uq_agent_failure_recovery_fingerprint",
+        ),
+        Index("ix_agent_failure_recoveries_owner_task", "owner_id", "task_id", "created_at"),
+        Index("ix_agent_failure_recoveries_status_expiry", "status", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    plan_root_task_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    source_job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("background_jobs.id", ondelete="RESTRICT"), index=True
+    )
+    source_execution_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_executions.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    failure_fingerprint: Mapped[str] = mapped_column(String(64))
+    classification: Mapped[str] = mapped_column(String(50))
+    recommended_action: Mapped[str] = mapped_column(String(32))
+    evidence_json: Mapped[str] = mapped_column(Text, default="{}")
+    options_json: Mapped[str] = mapped_column(Text, default="[]")
+    replacement_agents_json: Mapped[str] = mapped_column(Text, default="[]")
+    source_agent_id: Mapped[str] = mapped_column(String(100))
+    source_registry_version: Mapped[int] = mapped_column(Integer)
+    source_definition_fingerprint: Mapped[str] = mapped_column(String(64))
+    privacy_ceiling: Mapped[str] = mapped_column(String(20))
+    source_plan_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(20), default="proposed", index=True)
+    approved_action: Mapped[str] = mapped_column(String(32), default="")
+    admitted_task_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), nullable=True, unique=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class AgentFailureRecoveryEvent(Base):
+    """Append-only recovery decision and admission history without failure content."""
+
+    __tablename__ = "agent_failure_recovery_events"
+    __table_args__ = (
+        Index("ix_agent_failure_recovery_events_owner_recovery", "owner_id", "recovery_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    recovery_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_failure_recoveries.id", ondelete="RESTRICT"), index=True
+    )
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    event_type: Mapped[str] = mapped_column(String(40))
+    detail_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
 
 
 class EmailDraft(Base):

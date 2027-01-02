@@ -22,6 +22,7 @@ from app.models.entities import (
     AgentExecutionCheckpoint,
     AgentPlanApproval,
     AgentPlanEvent,
+    AgentPlanRevision,
     AgentParentResume,
     AgentTask,
     AgentDelegationJobClaim,
@@ -374,6 +375,16 @@ def record_plan_root_outcome(
             event_type=event_type,
             detail={"status": status, "classification": classification},
         )
+        revision = db.scalar(select(AgentPlanRevision).where(
+            AgentPlanRevision.owner_id == owner_id,
+            AgentPlanRevision.revision_task_id == approval.root_task_id,
+        ))
+        if revision is not None:
+            revision.status = {
+                "succeeded": "completed",
+                "failed": "failed",
+                "cancelled": "cancelled",
+            }[status]
 
 
 def reconcile_plan_children(
@@ -579,6 +590,10 @@ def decomposition_execution_status(
     ))
     if root is None or approval is None:
         raise PlanExecutionError("Decomposition plan is unavailable for this owner.")
+    revision = db.scalar(select(AgentPlanRevision).where(
+        AgentPlanRevision.owner_id == owner_id,
+        AgentPlanRevision.revision_task_id == root.id,
+    ))
     if (
         approval.binding_sha256 != approval.plan_fingerprint
         or root.decomposition_fingerprint != approval.plan_fingerprint
@@ -745,6 +760,21 @@ def decomposition_execution_status(
     else:
         overall = "running"
     safe_failure = _safe_failure(failure_classification) if overall in {"failed", "cancelled"} else None
+    change_summary: dict[str, Any] | None = None
+    safe_reason: str | None = None
+    if revision is not None:
+        try:
+            parsed_summary = json.loads(revision.change_summary_json)
+            if isinstance(parsed_summary, dict) and sanitize_sensitive_text(
+                json.dumps(parsed_summary, ensure_ascii=False, sort_keys=True)
+            ) == json.dumps(parsed_summary, ensure_ascii=False, sort_keys=True):
+                change_summary = parsed_summary
+        except (TypeError, ValueError):
+            change_summary = None
+        if sanitize_sensitive_text(revision.reason) == revision.reason:
+            safe_reason = revision.reason
+        else:
+            safe_reason = "A revised plan was requested."
     return {
         "root_task_id": root.id,
         "plan_fingerprint": approval.plan_fingerprint,
@@ -752,5 +782,9 @@ def decomposition_execution_status(
         "orchestration_status": overall,
         "current_subtask_id": current,
         "safe_failure_explanation": safe_failure,
+        "revision_number": revision.revision_number if revision is not None else None,
+        "parent_task_id": revision.parent_task_id if revision is not None else None,
+        "replan_reason": safe_reason,
+        "change_summary": change_summary,
         "tasks": item_rows,
     }

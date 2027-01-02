@@ -161,6 +161,8 @@ class AgentMemoryContextOut(BaseModel):
     memory_type: str
     memory_scope: str
     agent_id: str | None = None
+    shared_from_agent_id: str | None = None
+    share_grant_id: str | None = None
     source_task_id: str | None = None
     source_conversation_id: str | None = None
     source_message_id: str | None = None
@@ -169,6 +171,33 @@ class AgentMemoryContextOut(BaseModel):
     used: bool
     available: bool
     content_preview: str | None = None
+
+
+class AgentMemoryShareCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    memory_id: str = Field(min_length=1, max_length=36)
+    recipient_agent_id: str = Field(
+        min_length=3,
+        max_length=100,
+        pattern=r"^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$",
+    )
+    permitted_scope: Literal["planning_context"] = "planning_context"
+    expires_at: datetime
+
+
+class AgentMemoryShareGrantOut(BaseModel):
+    id: str
+    memory_id: str
+    source_agent_id: str
+    recipient_agent_id: str
+    permitted_scope: Literal["planning_context"]
+    source_registry_version: int
+    recipient_registry_version: int
+    created_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
+    status: Literal["active", "expired", "revoked", "stale", "unavailable"]
 
 
 # --- Tools ---
@@ -217,6 +246,72 @@ class DecompositionPlanDecisionRequest(BaseModel):
     decision: Literal["approve", "reject", "revoke"]
 
 
+class DecompositionPlanReplanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan_fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    request_key: str = Field(min_length=8, max_length=120, pattern=r"^[A-Za-z0-9_.:-]+$")
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class AgentFailureRecoveryDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    decision: Literal["approve", "reject"]
+    action: Literal["retry", "replacement_agent", "corrective_task", "replan", "human_intervention"]
+
+
+class AgentFailureRecoveryActionOut(BaseModel):
+    action: Literal["retry", "replacement_agent", "corrective_task", "replan", "human_intervention"]
+    available: bool
+    requires_approval: bool
+    explanation: str
+
+
+class AgentFailureRecoveryEventOut(BaseModel):
+    id: str
+    event_type: str
+    detail: dict[str, Any]
+    created_at: datetime
+
+
+class AgentFailureRecoveryOut(BaseModel):
+    id: str
+    owner_id: str
+    task_id: str
+    plan_root_task_id: str | None
+    source_job_id: str
+    source_execution_id: str | None
+    failure_fingerprint: str
+    classification: Literal[
+        "recoverable_application_failure",
+        "agent_provider_unavailability",
+        "permission_policy_rejection",
+        "dependency_failure",
+        "expired_execution_or_claim",
+        "cancellation",
+        "uncertain_external_side_effect",
+    ]
+    recommended_action: Literal[
+        "retry", "replacement_agent", "corrective_task", "replan", "human_intervention",
+    ]
+    evidence: dict[str, Any]
+    options: list[AgentFailureRecoveryActionOut]
+    replacement_agents: list[dict[str, Any]]
+    source_agent_id: str
+    source_registry_version: int
+    source_definition_fingerprint: str
+    privacy_ceiling: Literal["local_only", "cloud_allowed"]
+    source_plan_fingerprint: str
+    status: Literal["proposed", "approved", "rejected", "admitted", "expired", "blocked"]
+    approved_action: str
+    admitted_task_id: str | None
+    expires_at: datetime
+    created_at: datetime
+    decided_at: datetime | None
+    history: list[AgentFailureRecoveryEventOut] = Field(default_factory=list)
+
+
 class DecompositionPlanApprovalOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -262,6 +357,10 @@ class DecompositionPlanExecutionOut(BaseModel):
     ]
     current_subtask_id: str | None = None
     safe_failure_explanation: str | None = None
+    revision_number: int | None = None
+    parent_task_id: str | None = None
+    replan_reason: str | None = None
+    change_summary: dict[str, Any] | None = None
     tasks: list[DecompositionPlanExecutionTaskOut]
 
 

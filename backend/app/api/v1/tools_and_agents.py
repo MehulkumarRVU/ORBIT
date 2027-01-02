@@ -9,6 +9,15 @@ from app.agents.orchestrator import AgentOrchestrator
 from app.agents.decomposition import TaskDecompositionError
 from app.agents.plan_approval import PlanApprovalError, decide_decomposition_plan
 from app.agents.plan_execution import PlanExecutionError, decomposition_execution_status
+from app.agents.recovery import (
+    AgentRecoveryError,
+    admit_recovery,
+    assess_failure,
+    decide_recovery,
+    list_recoveries,
+    recovery_history,
+)
+from app.agents.replanning import PlanReplanningError, propose_decomposition_revision
 from app.agents.registry import definition_fingerprint, get_agent_registry
 from app.core.database import get_db
 from app.intelligence.router import get_router
@@ -21,10 +30,13 @@ from app.schemas.schemas import (
     AgentTaskOut,
     AgentTaskExecutionJobRequest,
     AgentMemoryContextOut,
+    AgentFailureRecoveryDecisionRequest,
+    AgentFailureRecoveryOut,
     DecompositionPlanApprovalOut,
     DecompositionPlanEventOut,
     DecompositionPlanExecutionOut,
     DecompositionPlanDecisionRequest,
+    DecompositionPlanReplanRequest,
     BackgroundJobOut,
     JobWorkerHealthOut,
     ToolExecuteRequest,
@@ -171,6 +183,7 @@ def get_agent_task_memory_context(
             agent_id=task.agent_id,
             privacy_ceiling=task.privacy_ceiling,
             memory_access=memory_access,
+            registry=registry,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=409, detail="Persisted agent memory context is invalid.") from exc
@@ -216,6 +229,146 @@ def decide_agent_decomposition_plan(
     except PlanApprovalError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return DecompositionPlanApprovalOut.model_validate(approval)
+
+
+@router.post(
+    "/agent/tasks/{task_id}/decomposition/replan",
+    response_model=AgentTaskOut,
+)
+async def propose_agent_decomposition_revision(
+    task_id: str,
+    payload: DecompositionPlanReplanRequest,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> AgentTaskOut:
+    owner_id = stable_owner_id(actor)
+    if AgentOrchestrator(db, get_router()).get_task(task_id, owner_id=owner_id) is None:
+        raise HTTPException(status_code=404, detail="Agent task not found")
+    try:
+        task = await propose_decomposition_revision(
+            db,
+            get_router(),
+            task_id=task_id,
+            owner_id=owner_id,
+            plan_fingerprint=payload.plan_fingerprint,
+            request_key=payload.request_key,
+            reason=payload.reason,
+            registry=get_agent_registry(),
+        )
+    except PlanReplanningError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TaskDecompositionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OperationalError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Plan revision is temporarily unavailable; retry with the same request key.",
+        ) from exc
+    return AgentTaskOut.model_validate(task)
+
+
+@router.post(
+    "/agent/tasks/{task_id}/recoveries/assess",
+    response_model=AgentFailureRecoveryOut,
+)
+def assess_agent_task_failure(
+    task_id: str,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> AgentFailureRecoveryOut:
+    try:
+        assessment = assess_failure(
+            db,
+            task_id=task_id,
+            owner_id=stable_owner_id(actor),
+            registry=get_agent_registry(),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AgentRecoveryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return AgentFailureRecoveryOut.model_validate(recovery_history(
+        db,
+        recovery_id=assessment.id,
+        owner_id=stable_owner_id(actor),
+    ))
+
+
+@router.get(
+    "/agent/tasks/{task_id}/recoveries",
+    response_model=list[AgentFailureRecoveryOut],
+)
+def list_agent_task_recoveries(
+    task_id: str,
+    limit: int = Query(default=10, ge=1, le=20),
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> list[AgentFailureRecoveryOut]:
+    try:
+        records = list_recoveries(
+            db,
+            task_id=task_id,
+            owner_id=stable_owner_id(actor),
+            limit=limit,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return [AgentFailureRecoveryOut.model_validate(item) for item in records]
+
+
+@router.post(
+    "/agent/recoveries/{recovery_id}/decision",
+    response_model=AgentFailureRecoveryOut,
+)
+def decide_agent_failure_recovery(
+    recovery_id: str,
+    payload: AgentFailureRecoveryDecisionRequest,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> AgentFailureRecoveryOut:
+    try:
+        result = decide_recovery(
+            db,
+            recovery_id=recovery_id,
+            owner_id=stable_owner_id(actor),
+            decision=payload.decision,
+            action=payload.action,
+            registry=get_agent_registry(),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AgentRecoveryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return AgentFailureRecoveryOut.model_validate(result)
+
+
+@router.post(
+    "/agent/recoveries/{recovery_id}/admit",
+    response_model=AgentFailureRecoveryOut,
+)
+async def admit_agent_failure_recovery(
+    recovery_id: str,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> AgentFailureRecoveryOut:
+    try:
+        result = await admit_recovery(
+            db,
+            get_router(),
+            recovery_id=recovery_id,
+            owner_id=stable_owner_id(actor),
+            registry=get_agent_registry(),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AgentRecoveryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OperationalError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Recovery admission is temporarily unavailable; retry the same request.",
+        ) from exc
+    return AgentFailureRecoveryOut.model_validate(result)
 
 
 @router.get(

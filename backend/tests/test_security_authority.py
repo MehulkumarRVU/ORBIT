@@ -596,6 +596,7 @@ def test_security_models_preserve_existing_tables(test_env) -> None:
         "conversations",
         "messages",
         "memories",
+        "agent_memory_share_grants",
         "tool_executions",
         "agent_tasks",
         "agent_executions",
@@ -619,6 +620,9 @@ def test_security_models_preserve_existing_tables(test_env) -> None:
         "background_job_events",
         "agent_plan_approvals",
         "agent_plan_events",
+        "agent_plan_revisions",
+        "agent_failure_recoveries",
+        "agent_failure_recovery_events",
     }
     assert set(Base.metadata.tables) == expected_tables
 

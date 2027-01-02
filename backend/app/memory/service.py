@@ -7,13 +7,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import log
 
-from sqlalchemy import and_, desc, or_, select
+from sqlalchemy import and_, desc, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.agents.registry import AgentRegistry, get_agent_registry
+from app.agents.registry import AgentDefinition, AgentRegistry, definition_fingerprint, get_agent_registry
 from app.core.text import normalize_unicode_text
-from app.models.entities import AgentTask, Conversation, Memory
-from app.schemas.schemas import MemoryCreate, MemoryUpdate
+from app.models.entities import AgentMemoryShareGrant, AgentTask, Conversation, Memory, ToolExecution
+from app.schemas.schemas import AgentMemoryShareCreate, MemoryCreate, MemoryUpdate
 from app.security.authority import SecurityAuthority
 from app.security.zones import contains_sensitive_credential
 
@@ -54,6 +54,8 @@ class RetrievedMemory:
     relevance_score: float
     relevance_explanation: str
     context_text: str
+    shared_from_agent_id: str | None = None
+    share_grant_id: str | None = None
 
 
 def _utcnow() -> datetime:
@@ -269,6 +271,72 @@ class MemoryService:
                 registry.resolve(agent_id)
             except (LookupError, PermissionError) as exc:
                 raise PermissionError("Memory agent scope is not registered and enabled.") from exc
+
+    @staticmethod
+    def _share_agent_definition(agent_id: str, registry: AgentRegistry) -> tuple[AgentDefinition, str]:
+        try:
+            definition = registry.resolve(agent_id)
+        except (LookupError, PermissionError) as exc:
+            raise PermissionError("Memory sharing requires current, enabled agent definitions.") from exc
+        if definition.memory_access != "owner_memory":
+            raise PermissionError("Both agents must be authorized for owner-memory context.")
+        return definition, definition_fingerprint(definition)
+
+    def _share_grant_is_current(
+        self,
+        grant: AgentMemoryShareGrant,
+        memory: Memory,
+        *,
+        recipient_agent_id: str,
+        privacy_ceiling: str,
+        registry: AgentRegistry,
+    ) -> bool:
+        now = _utcnow()
+        if (
+            grant.owner_id != self.owner_id
+            or grant.memory_id != memory.id
+            or grant.recipient_agent_id != recipient_agent_id
+            or grant.source_agent_id == recipient_agent_id
+            or grant.permitted_scope != "planning_context"
+            or grant.revoked_at is not None
+            or _coerce_utc(grant.expires_at) <= now
+            or memory.owner_id != self.owner_id
+            or memory.memory_scope != "agent"
+            or memory.agent_id != grant.source_agent_id
+            or memory.revoked_at is not None
+            or (memory.expires_at is not None and _coerce_utc(memory.expires_at) <= now)
+            or memory.is_private != grant.memory_is_private
+            or (memory.is_private and privacy_ceiling != "local_only")
+            or hashlib.sha256(memory.content.encode("utf-8")).hexdigest() != grant.memory_content_sha256
+            or contains_sensitive_credential({"content": memory.content, "tags": memory.tags})
+            or privacy_ceiling not in {"local_only", "cloud_allowed"}
+        ):
+            return False
+        try:
+            source_pinned = registry.resolve(grant.source_agent_id, grant.source_registry_version)
+            source_current = registry.resolve(grant.source_agent_id)
+            recipient_pinned = registry.resolve(grant.recipient_agent_id, grant.recipient_registry_version)
+            recipient_current = registry.resolve(grant.recipient_agent_id)
+        except (LookupError, PermissionError):
+            return False
+        return (
+            source_pinned.memory_access == "owner_memory"
+            and recipient_pinned.memory_access == "owner_memory"
+            and source_pinned.version == source_current.version == grant.source_registry_version
+            and recipient_pinned.version == recipient_current.version == grant.recipient_registry_version
+            and definition_fingerprint(source_pinned) == grant.source_definition_fingerprint
+            and definition_fingerprint(recipient_pinned) == grant.recipient_definition_fingerprint
+        )
+
+    def _add_share_audit(self, event: str, payload: dict[str, object]) -> None:
+        safe_payload = self.security.sanitize_audit_payload({"event": event, **payload})
+        self.db.add(ToolExecution(
+            tool_name=f"memory_share:{event}",
+            input_json=json.dumps(safe_payload, ensure_ascii=False, sort_keys=True),
+            output_json=json.dumps({"event": event}, ensure_ascii=False),
+            approval_status="auto",
+            execution_status="success",
+        ))
 
     def upsert_memory(
         self,
@@ -546,9 +614,193 @@ class MemoryService:
         item.revoked_at = _utcnow()
         item.memory_key = None
         item.updated_at = item.revoked_at
+        revoked_grants = self.db.execute(
+            update(AgentMemoryShareGrant)
+            .where(
+                AgentMemoryShareGrant.owner_id == self.owner_id,
+                AgentMemoryShareGrant.memory_id == item.id,
+                AgentMemoryShareGrant.revoked_at.is_(None),
+            )
+            .values(revoked_at=item.revoked_at)
+        ).rowcount
+        if revoked_grants:
+            self._add_share_audit(
+                "memory_revoked",
+                {"memory_id": item.id, "revoked_grant_count": revoked_grants},
+            )
         self.db.commit()
         self.db.refresh(item)
         return item
+
+    def create_agent_share_grant(
+        self,
+        payload: AgentMemoryShareCreate,
+        *,
+        registry: AgentRegistry | None = None,
+    ) -> AgentMemoryShareGrant:
+        memory = self.get_memory(payload.memory_id)
+        if memory is None:
+            raise LookupError("Memory not found.")
+        if memory.memory_scope != "agent" or not memory.agent_id:
+            raise PermissionError("Only agent-specific memories can be shared across agents.")
+        if memory.revoked_at is not None or (
+            memory.expires_at is not None and _coerce_utc(memory.expires_at) <= _utcnow()
+        ):
+            raise PermissionError("Expired or revoked memories cannot be shared.")
+        self._assert_safe_content(memory.content, memory.tags)
+        active_registry = registry or get_agent_registry()
+        source, source_fingerprint = self._share_agent_definition(memory.agent_id, active_registry)
+        recipient, recipient_fingerprint = self._share_agent_definition(payload.recipient_agent_id, active_registry)
+        if source.agent_id == recipient.agent_id:
+            raise PermissionError("An agent cannot create a cross-agent grant to itself.")
+        if payload.permitted_scope != "planning_context":
+            raise PermissionError("Only planning-context sharing is supported.")
+        now = _utcnow()
+        expires_at = _coerce_utc(payload.expires_at)
+        if expires_at <= now or expires_at > now + timedelta(days=365):
+            raise PermissionError("Share-grant expiration must be within the next 365 days.")
+        memory_content_sha256 = hashlib.sha256(memory.content.encode("utf-8")).hexdigest()
+        audit_payload: dict[str, object] = {
+            "operation": "agent_memory_share_granted",
+            "owner_id": self.owner_id,
+            "memory_id": memory.id,
+            "memory_is_private": memory.is_private,
+            "source_agent_id": source.agent_id,
+            "recipient_agent_id": recipient.agent_id,
+            "permitted_scope": payload.permitted_scope,
+            "source_registry_version": source.version,
+            "recipient_registry_version": recipient.version,
+            "expires_at": expires_at.isoformat(),
+        }
+        decision = self.security.authorize(
+            "memory_write",
+            resource_summary=f"agent_memory_share:{memory.id}:{recipient.agent_id}",
+            payload=audit_payload,
+            allow_daily_policy=False,
+        )
+        if not decision.allowed:
+            raise PermissionError(decision.reason)
+
+        existing = self.db.scalar(select(AgentMemoryShareGrant).where(
+            AgentMemoryShareGrant.owner_id == self.owner_id,
+            AgentMemoryShareGrant.memory_id == memory.id,
+            AgentMemoryShareGrant.recipient_agent_id == recipient.agent_id,
+            AgentMemoryShareGrant.permitted_scope == payload.permitted_scope,
+            AgentMemoryShareGrant.source_registry_version == source.version,
+            AgentMemoryShareGrant.source_definition_fingerprint == source_fingerprint,
+            AgentMemoryShareGrant.recipient_registry_version == recipient.version,
+            AgentMemoryShareGrant.recipient_definition_fingerprint == recipient_fingerprint,
+            AgentMemoryShareGrant.memory_content_sha256 == memory_content_sha256,
+            AgentMemoryShareGrant.memory_is_private.is_(memory.is_private),
+            AgentMemoryShareGrant.revoked_at.is_(None),
+            AgentMemoryShareGrant.expires_at > now,
+        ))
+        if existing is not None:
+            return existing
+
+        grant = AgentMemoryShareGrant(
+            owner_id=self.owner_id,
+            source_agent_id=source.agent_id,
+            recipient_agent_id=recipient.agent_id,
+            memory_id=memory.id,
+            memory_content_sha256=memory_content_sha256,
+            memory_is_private=memory.is_private,
+            permitted_scope=payload.permitted_scope,
+            source_registry_version=source.version,
+            source_definition_fingerprint=source_fingerprint,
+            recipient_registry_version=recipient.version,
+            recipient_definition_fingerprint=recipient_fingerprint,
+            expires_at=expires_at,
+        )
+        self.db.add(grant)
+        self.db.flush()
+        self._add_share_audit("granted", {**audit_payload, "grant_id": grant.id})
+        self.db.commit()
+        self.db.refresh(grant)
+        return grant
+
+    def list_agent_share_grants(
+        self,
+        *,
+        registry: AgentRegistry | None = None,
+    ) -> list[dict[str, object]]:
+        active_registry = registry or get_agent_registry()
+        now = _utcnow()
+        grants = self.db.scalars(
+            select(AgentMemoryShareGrant)
+            .where(AgentMemoryShareGrant.owner_id == self.owner_id)
+            .order_by(desc(AgentMemoryShareGrant.created_at), desc(AgentMemoryShareGrant.id))
+        ).all()
+        results: list[dict[str, object]] = []
+        for grant in grants:
+            memory = self.get_memory(grant.memory_id)
+            if grant.revoked_at is not None:
+                status = "revoked"
+            elif _coerce_utc(grant.expires_at) <= now:
+                status = "expired"
+            elif (
+                memory is None
+                or memory.revoked_at is not None
+                or (memory.expires_at is not None and _coerce_utc(memory.expires_at) <= now)
+            ):
+                status = "unavailable"
+            elif not self._share_grant_is_current(
+                grant,
+                memory,
+                recipient_agent_id=grant.recipient_agent_id,
+                privacy_ceiling="local_only",
+                registry=active_registry,
+            ):
+                status = "stale"
+            else:
+                status = "active"
+            results.append({
+                "id": grant.id,
+                "memory_id": grant.memory_id,
+                "source_agent_id": grant.source_agent_id,
+                "recipient_agent_id": grant.recipient_agent_id,
+                "permitted_scope": grant.permitted_scope,
+                "source_registry_version": grant.source_registry_version,
+                "recipient_registry_version": grant.recipient_registry_version,
+                "created_at": grant.created_at,
+                "expires_at": grant.expires_at,
+                "revoked_at": grant.revoked_at,
+                "status": status,
+            })
+        return results
+
+    def revoke_agent_share_grant(self, grant_id: str) -> AgentMemoryShareGrant | None:
+        grant = self.db.scalar(select(AgentMemoryShareGrant).where(
+            AgentMemoryShareGrant.id == grant_id,
+            AgentMemoryShareGrant.owner_id == self.owner_id,
+        ))
+        if grant is None:
+            return None
+        if grant.revoked_at is not None:
+            return grant
+        now = _utcnow()
+        payload: dict[str, object] = {
+            "operation": "agent_memory_share_revoked",
+            "owner_id": self.owner_id,
+            "grant_id": grant.id,
+            "memory_id": grant.memory_id,
+            "source_agent_id": grant.source_agent_id,
+            "recipient_agent_id": grant.recipient_agent_id,
+            "permitted_scope": grant.permitted_scope,
+        }
+        decision = self.security.authorize(
+            "memory_write",
+            resource_summary=f"agent_memory_share_revoke:{grant.id}",
+            payload=payload,
+            allow_daily_policy=False,
+        )
+        if not decision.allowed:
+            raise PermissionError(decision.reason)
+        grant.revoked_at = now
+        self._add_share_audit("revoked", payload)
+        self.db.commit()
+        self.db.refresh(grant)
+        return grant
 
     def delete_memory(self, memory_id: str, approval_id: str | None = None) -> bool:
         item = self.get_memory(memory_id)
@@ -557,6 +809,20 @@ class MemoryService:
         decision = self.security.authorize_delete("memory", memory_id, approval_id)
         if not decision.allowed:
             raise PermissionError(decision.reason)
+        revoked_grants = self.db.execute(
+            update(AgentMemoryShareGrant)
+            .where(
+                AgentMemoryShareGrant.owner_id == self.owner_id,
+                AgentMemoryShareGrant.memory_id == item.id,
+                AgentMemoryShareGrant.revoked_at.is_(None),
+            )
+            .values(revoked_at=_utcnow())
+        ).rowcount
+        if revoked_grants:
+            self._add_share_audit(
+                "memory_deleted",
+                {"memory_id": item.id, "revoked_grant_count": revoked_grants},
+            )
         self.db.delete(item)
         self.db.commit()
         return True
@@ -598,12 +864,20 @@ class MemoryService:
         privacy_ceiling: str,
         memory_access: str,
         limit: int = _MAX_AGENT_CONTEXT_ITEMS,
+        registry: AgentRegistry | None = None,
     ) -> list[RetrievedMemory]:
         if memory_access != "owner_memory":
             return []
         if privacy_ceiling not in {"local_only", "cloud_allowed"}:
             raise PermissionError("Agent memory retrieval requires a valid privacy ceiling.")
         if not agent_id or not _tokens(text):
+            return []
+        active_registry = registry or get_agent_registry()
+        try:
+            recipient_definition = active_registry.resolve(agent_id)
+        except (LookupError, PermissionError) as exc:
+            raise PermissionError("Agent memory retrieval requires a current, enabled recipient definition.") from exc
+        if recipient_definition.memory_access != "owner_memory":
             return []
         now = _utcnow()
         stmt = select(Memory).where(
@@ -622,13 +896,71 @@ class MemoryService:
             item for item in self.db.scalars(stmt).all()
             if not contains_sensitive_credential({"content": item.content, "tags": item.tags})
         ]
-        return _rank_candidates(
+        candidate_ids = {item.id for item in candidates}
+        shared_sources: dict[str, tuple[str, str]] = {}
+        grants = self.db.scalars(select(AgentMemoryShareGrant).where(
+            AgentMemoryShareGrant.owner_id == self.owner_id,
+            AgentMemoryShareGrant.recipient_agent_id == agent_id,
+            AgentMemoryShareGrant.permitted_scope == "planning_context",
+            AgentMemoryShareGrant.revoked_at.is_(None),
+            AgentMemoryShareGrant.expires_at > now,
+        ).order_by(desc(AgentMemoryShareGrant.created_at))).all()
+        for grant in grants:
+            memory = self.get_memory(grant.memory_id)
+            if (
+                memory is None
+                or memory.id in candidate_ids
+                or not self._share_grant_is_current(
+                    grant,
+                    memory,
+                    recipient_agent_id=agent_id,
+                    privacy_ceiling=privacy_ceiling,
+                    registry=active_registry,
+                )
+            ):
+                continue
+            candidates.append(memory)
+            candidate_ids.add(memory.id)
+            shared_sources[memory.id] = (grant.source_agent_id, grant.id)
+
+        ranked = _rank_candidates(
             text,
             specialization,
             candidates,
             limit=min(max(limit, 0), _MAX_AGENT_CONTEXT_ITEMS),
             max_chars=_MAX_AGENT_CONTEXT_CHARS,
         )
+        results = [
+            RetrievedMemory(
+                memory=item.memory,
+                relevance_score=item.relevance_score,
+                relevance_explanation=item.relevance_explanation,
+                context_text=item.context_text,
+                shared_from_agent_id=shared_sources[item.memory.id][0],
+                share_grant_id=shared_sources[item.memory.id][1],
+            )
+            if item.memory.id in shared_sources
+            else item
+            for item in ranked
+        ]
+        shared = [item for item in results if item.share_grant_id is not None]
+        if shared:
+            decision = self.security.authorize(
+                "memory_read",
+                resource_summary="agent_shared_memory_retrieval",
+                payload={
+                    "owner_id": self.owner_id,
+                    "recipient_agent_id": agent_id,
+                    "memory_ids": [item.memory.id for item in shared],
+                    "source_agent_ids": [item.shared_from_agent_id for item in shared],
+                    "grant_ids": [item.share_grant_id for item in shared],
+                },
+                allow_daily_policy=False,
+                audit_on_allow=True,
+            )
+            if not decision.allowed:
+                raise PermissionError(decision.reason)
+        return results
 
     @staticmethod
     def context_manifest(memories: list[RetrievedMemory]) -> str:
@@ -638,6 +970,8 @@ class MemoryService:
                 "memory_type": item.memory.memory_type,
                 "memory_scope": item.memory.memory_scope,
                 "agent_id": item.memory.agent_id,
+                "shared_from_agent_id": item.shared_from_agent_id,
+                "share_grant_id": item.share_grant_id,
                 "source_task_id": item.memory.source_task_id,
                 "source_conversation_id": item.memory.source_conversation_id,
                 "source_message_id": item.memory.source_message_id,
@@ -673,13 +1007,18 @@ class MemoryService:
         agent_id: str,
         privacy_ceiling: str,
         memory_access: str,
+        registry: AgentRegistry | None = None,
+        provider_dispatch: bool = False,
     ) -> None:
         manifest = self._parse_context_manifest(context_json)
-        if not manifest:
-            return
-        if memory_access != "owner_memory" or privacy_ceiling not in {"local_only", "cloud_allowed"}:
+        if manifest and (
+            memory_access != "owner_memory"
+            or privacy_ceiling not in {"local_only", "cloud_allowed"}
+        ):
             raise PermissionError("Agent memory authorization or privacy ceiling changed.")
+        active_registry = registry or get_agent_registry()
         now = _utcnow()
+        shared_entries: list[dict[str, object]] = []
         for entry in manifest:
             memory_id = entry.get("memory_id")
             if not isinstance(memory_id, str):
@@ -700,13 +1039,72 @@ class MemoryService:
                 or memory.source_conversation_id != entry.get("source_conversation_id")
                 or memory.source_message_id != entry.get("source_message_id")
                 or _coerce_utc(memory.updated_at).isoformat() != entry.get("updated_at")
-                or (memory.memory_scope == "agent" and memory.agent_id != agent_id)
+                or (memory.memory_scope == "agent" and memory.agent_id is None)
+                or (memory.memory_scope != "agent" and memory.agent_id is not None)
                 or (memory.is_private and privacy_ceiling != "local_only")
                 or memory.is_private != entry.get("is_private")
                 or hashlib.sha256(memory.content.encode("utf-8")).hexdigest() != entry.get("content_sha256")
                 or contains_sensitive_credential({"content": memory.content, "tags": memory.tags})
             ):
                 raise PermissionError("Retrieved memory changed or is no longer authorized; re-plan the task.")
+            grant_id = entry.get("share_grant_id")
+            shared_from_agent_id = entry.get("shared_from_agent_id")
+            if memory.memory_scope == "agent" and memory.agent_id != agent_id:
+                if (
+                    not isinstance(grant_id, str)
+                    or shared_from_agent_id != memory.agent_id
+                ):
+                    raise PermissionError("Cross-agent memory context has no valid sharing grant.")
+                grant = self.db.scalar(
+                    select(AgentMemoryShareGrant)
+                    .where(
+                        AgentMemoryShareGrant.id == grant_id,
+                        AgentMemoryShareGrant.owner_id == self.owner_id,
+                        AgentMemoryShareGrant.memory_id == memory.id,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                if (
+                    grant is None
+                    or not self._share_grant_is_current(
+                        grant,
+                        memory,
+                        recipient_agent_id=agent_id,
+                        privacy_ceiling=privacy_ceiling,
+                        registry=active_registry,
+                    )
+                ):
+                    raise PermissionError("Shared memory grant expired, changed, or was revoked; re-plan the task.")
+                shared_entries.append(entry)
+            elif grant_id is not None or shared_from_agent_id is not None:
+                raise PermissionError("Persisted memory sharing provenance is inconsistent.")
+
+        if provider_dispatch:
+            dispatch_payload = {
+                "owner_id": self.owner_id,
+                "agent_id": agent_id,
+                "memory_ids": [entry.get("memory_id") for entry in shared_entries],
+                "grant_ids": [entry.get("share_grant_id") for entry in shared_entries],
+                "source_agent_ids": [entry.get("shared_from_agent_id") for entry in shared_entries],
+            }
+            decision = self.security.authorize(
+                "agent_runtime",
+                resource_summary="agent_memory_provider_dispatch",
+                payload=dispatch_payload,
+                allow_daily_policy=False,
+            )
+            if not decision.allowed:
+                raise PermissionError(decision.reason)
+            if shared_entries:
+                decision = self.security.authorize(
+                    "memory_read",
+                    resource_summary="agent_shared_memory_provider_dispatch",
+                    payload=dispatch_payload,
+                    allow_daily_policy=False,
+                    audit_on_allow=True,
+                )
+                if not decision.allowed:
+                    raise PermissionError(decision.reason)
 
     def context_for_display(
         self,
@@ -715,8 +1113,10 @@ class MemoryService:
         agent_id: str,
         privacy_ceiling: str,
         memory_access: str,
+        registry: AgentRegistry | None = None,
     ) -> list[dict[str, object]]:
         manifest = self._parse_context_manifest(context_json)
+        active_registry = registry or get_agent_registry()
         results: list[dict[str, object]] = []
         for entry in manifest:
             memory_id = entry.get("memory_id")
@@ -740,17 +1140,51 @@ class MemoryService:
                 and memory.source_conversation_id == entry.get("source_conversation_id")
                 and memory.source_message_id == entry.get("source_message_id")
                 and _coerce_utc(memory.updated_at).isoformat() == entry.get("updated_at")
-                and (memory.memory_scope != "agent" or memory.agent_id == agent_id)
+                and (memory.memory_scope != "agent" or memory.agent_id is not None)
+                and (memory.memory_scope == "agent" or memory.agent_id is None)
                 and (not memory.is_private or privacy_ceiling == "local_only")
                 and memory.is_private == entry.get("is_private")
                 and hashlib.sha256(memory.content.encode("utf-8")).hexdigest() == entry.get("content_sha256")
                 and not contains_sensitive_credential({"content": memory.content, "tags": memory.tags})
             )
+            grant_id = entry.get("share_grant_id")
+            shared_from_agent_id = entry.get("shared_from_agent_id")
+            safe_grant_id = grant_id if isinstance(grant_id, str) else None
+            safe_shared_from_agent_id = (
+                shared_from_agent_id if isinstance(shared_from_agent_id, str) else None
+            )
+            if (grant_id is not None and safe_grant_id is None) or (
+                shared_from_agent_id is not None and safe_shared_from_agent_id is None
+            ):
+                available = False
+            if available and memory is not None and memory.memory_scope == "agent" and memory.agent_id != agent_id:
+                grant = self.db.scalar(select(AgentMemoryShareGrant).where(
+                    AgentMemoryShareGrant.id == safe_grant_id,
+                    AgentMemoryShareGrant.owner_id == self.owner_id,
+                    AgentMemoryShareGrant.memory_id == memory.id,
+                )) if safe_grant_id is not None else None
+                available = (
+                    grant is not None
+                    and safe_shared_from_agent_id == memory.agent_id
+                    and self._share_grant_is_current(
+                        grant,
+                        memory,
+                        recipient_agent_id=agent_id,
+                        privacy_ceiling=privacy_ceiling,
+                        registry=active_registry,
+                    )
+                )
+            elif grant_id is not None or shared_from_agent_id is not None:
+                available = False
+            elif available and memory is not None and memory.memory_scope == "agent":
+                available = memory.agent_id == agent_id
             results.append({
                 "memory_id": memory_id,
                 "memory_type": entry.get("memory_type", "fact"),
                 "memory_scope": entry.get("memory_scope", "user"),
                 "agent_id": entry.get("agent_id"),
+                "shared_from_agent_id": safe_shared_from_agent_id,
+                "share_grant_id": safe_grant_id,
                 "source_task_id": entry.get("source_task_id"),
                 "source_conversation_id": entry.get("source_conversation_id"),
                 "source_message_id": entry.get("source_message_id"),

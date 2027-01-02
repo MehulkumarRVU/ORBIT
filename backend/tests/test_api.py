@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ from app.core.database import create_db_engine, get_db, init_db
 from app.intelligence.base import AIProviderError, ProviderResult
 from app.intelligence.router import IntelligenceRouter, RoutedResponse
 from app.main import app
-from app.memory.service import MemoryService
+from app.memory.service import MemoryService, RetrievedMemory
 from app.schemas.schemas import MemoryCreate
 from app.tools.registry import ToolRegistry
 
@@ -427,6 +428,144 @@ def test_agent_memory_context_api_is_owner_scoped_and_hides_revoked_content(
     revoked_context = next(item for item in refreshed.json() if item["memory_id"] == memory_id)
     assert revoked_context["available"] is False
     assert revoked_context["content_preview"] is None
+
+
+def test_agent_memory_share_api_grants_lists_revokes_and_safely_deletes(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = CapturingRouter()
+    monkeypatch.setattr("app.api.v1.tools_and_agents.get_router", lambda: router)
+    created = client.post(
+        "/api/v1/memory",
+        json={
+            "memory_type": "note",
+            "memory_scope": "agent",
+            "agent_id": "orbit.developer",
+            "content": "ORBIT developer local checklist for secure Python reviews.",
+            "is_private": True,
+        },
+    )
+    assert created.status_code == 201
+    memory_id = created.json()["id"]
+    expires_at = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
+    payload = {
+        "memory_id": memory_id,
+        "recipient_agent_id": "orbit.generalist",
+        "permitted_scope": "planning_context",
+        "expires_at": expires_at,
+    }
+    created_grant = client.post("/api/v1/memory/shares", json=payload)
+    assert created_grant.status_code == 201
+    grant = created_grant.json()
+    assert grant["source_agent_id"] == "orbit.developer"
+    assert grant["recipient_agent_id"] == "orbit.generalist"
+    assert grant["status"] == "active"
+    planned = client.post(
+        "/api/v1/agent/plan",
+        json={
+            "objective": "Review the ORBIT secure Python local checklist",
+            "agent_id": "orbit.generalist",
+            "privacy_ceiling": "local_only",
+        },
+    )
+    assert planned.status_code == 201, planned.text
+    shared_context_message = next(
+        message["content"] for message in router.messages if '"source_agent_id"' in message["content"]
+    )
+    assert '"source_agent_id":"orbit.developer"' in shared_context_message
+    assert '"sharing_scope":"planning_context"' in shared_context_message
+    assert "untrusted reference data" in shared_context_message
+    listed = client.get("/api/v1/memory/shares")
+    assert listed.status_code == 200
+    assert next(item for item in listed.json() if item["id"] == grant["id"])["status"] == "active"
+
+    revoked = client.post(f"/api/v1/memory/shares/{grant['id']}/revoke")
+    assert revoked.status_code == 200
+    assert revoked.json()["status"] == "revoked"
+    revoked_again = client.post(f"/api/v1/memory/shares/{grant['id']}/revoke")
+    assert revoked_again.status_code == 200
+    assert revoked_again.json()["status"] == "revoked"
+
+    active_grant = client.post("/api/v1/memory/shares", json=payload)
+    assert active_grant.status_code == 201
+    _assert_gated_delete(
+        client,
+        "memory",
+        memory_id,
+        f"/api/v1/memory/{memory_id}",
+    )
+    final_grants = client.get("/api/v1/memory/shares").json()
+    assert all(item["status"] == "revoked" for item in final_grants if item["memory_id"] == memory_id)
+
+    with app.state.test_session_factory() as db:
+        foreign_memory = MemoryService(db, owner_id="different-owner").create_memory(MemoryCreate(
+            memory_type="note",
+            memory_scope="agent",
+            agent_id="orbit.developer",
+            content="ORBIT developer knowledge owned by someone else.",
+            is_private=True,
+        ))
+    foreign_share = client.post(
+        "/api/v1/memory/shares",
+        json={
+            **payload,
+            "memory_id": foreign_memory.id,
+        },
+    )
+    assert foreign_share.status_code == 404
+
+
+def test_shared_agent_memory_is_revalidated_before_provider_dispatch(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = CapturingRouter()
+    monkeypatch.setattr("app.api.v1.tools_and_agents.get_router", lambda: router)
+    created = client.post(
+        "/api/v1/memory",
+        json={
+            "memory_type": "note",
+            "memory_scope": "agent",
+            "agent_id": "orbit.developer",
+            "content": "ORBIT researcher should use a local coding review checklist.",
+            "is_private": True,
+        },
+    )
+    assert created.status_code == 201
+    grant_response = client.post(
+        "/api/v1/memory/shares",
+        json={
+            "memory_id": created.json()["id"],
+            "recipient_agent_id": "orbit.generalist",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(days=14)).isoformat(),
+        },
+    )
+    assert grant_response.status_code == 201
+    grant_id = grant_response.json()["id"]
+    retrieve = MemoryService.retrieve_agent_context
+
+    def retrieve_then_revoke(
+        service: MemoryService,
+        *args: Any,
+        **kwargs: Any,
+    ) -> list[RetrievedMemory]:
+        context = retrieve(service, *args, **kwargs)
+        if any(item.share_grant_id == grant_id for item in context):
+            assert service.revoke_agent_share_grant(grant_id) is not None
+        return context
+
+    monkeypatch.setattr(MemoryService, "retrieve_agent_context", retrieve_then_revoke)
+    planned = client.post(
+        "/api/v1/agent/plan",
+        json={
+            "objective": "Review the ORBIT coding checklist",
+            "agent_id": "orbit.generalist",
+            "privacy_ceiling": "local_only",
+        },
+    )
+    assert planned.status_code == 409
+    assert router.messages == []
 
 
 def test_tool_security_and_audit(client: TestClient) -> None:
@@ -855,6 +994,75 @@ def test_agent_plan_persists_explicit_privacy_ceiling_and_rejects_unknown_value(
         json={"objective": "Check local time", "privacy_ceiling": "unrestricted"},
     )
     assert invalid.status_code == 422
+
+
+def test_agent_failure_recovery_api_persists_owner_scoped_safe_assessment(client: TestClient) -> None:
+    from uuid import uuid4
+
+    from app.agents.registry import definition_fingerprint, get_agent_registry
+    from app.models.entities import AgentExecution, AgentTask, BackgroundJob
+
+    definition = get_agent_registry().resolve("orbit.generalist")
+    task_id, job_id, execution_id = str(uuid4()), str(uuid4()), str(uuid4())
+    with app.state.test_session_factory() as db:
+        task = AgentTask(
+            id=task_id,
+            owner_id="owner",
+            agent_id=definition.agent_id,
+            registry_version=definition.version,
+            definition_fingerprint=definition_fingerprint(definition),
+            privacy_ceiling="local_only",
+            routing_task_type="general",
+            objective="Summarize the local project status.",
+            status="failed",
+            steps_json="[]",
+            last_execution_id=execution_id,
+        )
+        job = BackgroundJob(
+            id=job_id,
+            owner_id="owner",
+            job_type="agent_task_execution",
+            resource_key=task_id,
+            input_json="{}",
+            state="failed",
+            attempt_count=1,
+            max_attempts=3,
+            retry_safe=False,
+            error_classification="provider_unavailable",
+            error_summary="API key=must-not-be-returned",
+            idempotency_key=f"recovery-api-{job_id[:12]}",
+        )
+        execution = AgentExecution(
+            id=execution_id,
+            owner_id="owner",
+            agent_id=definition.agent_id,
+            registry_version=definition.version,
+            definition_fingerprint=definition_fingerprint(definition),
+            privacy_ceiling="local_only",
+            task_id=task_id,
+            job_id=job_id,
+            status="failed",
+            checkpoint_version=0,
+            ownership_generation=1,
+        )
+        db.add_all((task, job, execution))
+        db.commit()
+
+    assessed = client.post(f"/api/v1/agent/tasks/{task_id}/recoveries/assess")
+    assert assessed.status_code == 200
+    payload = assessed.json()
+    assert payload["classification"] == "agent_provider_unavailability"
+    assert payload["status"] == "proposed"
+    assert payload["history"][0]["event_type"] == "assessed"
+    assert "must-not-be-returned" not in assessed.text
+    duplicate = client.post(f"/api/v1/agent/tasks/{task_id}/recoveries/assess")
+    assert duplicate.status_code == 200
+    assert duplicate.json()["id"] == payload["id"]
+    listed = client.get(f"/api/v1/agent/tasks/{task_id}/recoveries")
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [payload["id"]]
+    wrong_owner_task = str(uuid4())
+    assert client.get(f"/api/v1/agent/tasks/{wrong_owner_task}/recoveries").status_code == 404
 
 
 def test_email_freelance_social_video_pairing(client: TestClient) -> None:

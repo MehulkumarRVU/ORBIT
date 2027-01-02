@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -7,10 +9,11 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
+from app.agents.registry import AgentRegistry, get_agent_registry
 from app.core.database import create_db_engine, init_db
 from app.memory.service import MemoryService
-from app.models.entities import AgentTask, Memory
-from app.schemas.schemas import MemoryCreate
+from app.models.entities import AgentMemoryShareGrant, AgentTask, Memory, ToolExecution
+from app.schemas.schemas import AgentMemoryShareCreate, MemoryCreate
 
 
 def _session_maker(tmp_path: Path, filename: str):
@@ -362,6 +365,362 @@ def test_scoped_memory_keys_and_context_size_limits(tmp_path: Path) -> None:
                     privacy_ceiling="local_only",
                     memory_access="owner_memory",
                 )
+    finally:
+        engine.dispose()
+
+
+def test_agent_memory_share_grant_is_explicit_owner_scoped_and_provenanced(tmp_path: Path) -> None:
+    engine, session_maker = _session_maker(tmp_path, "agent_memory_shares.db")
+    try:
+        with session_maker() as db:
+            owner_service = MemoryService(db, owner_id="owner")
+            source_memory = owner_service.create_memory(MemoryCreate(
+                memory_type="note",
+                memory_scope="agent",
+                agent_id="orbit.developer",
+                content="ORBIT developer tasks use a local Python review checklist.",
+                is_private=True,
+            ))
+            payload = AgentMemoryShareCreate(
+                memory_id=source_memory.id,
+                recipient_agent_id="orbit.researcher",
+                expires_at=datetime.now(timezone.utc) + timedelta(days=14),
+            )
+            grant = owner_service.create_agent_share_grant(payload)
+            duplicate = owner_service.create_agent_share_grant(payload)
+            assert duplicate.id == grant.id
+            assert grant.owner_id == "owner"
+            assert grant.source_agent_id == "orbit.developer"
+            assert grant.recipient_agent_id == "orbit.researcher"
+            assert grant.permitted_scope == "planning_context"
+
+            retrieved = owner_service.retrieve_agent_context(
+                "ORBIT Python review checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            shared = next(item for item in retrieved if item.memory.id == source_memory.id)
+            assert shared.shared_from_agent_id == "orbit.developer"
+            assert shared.share_grant_id == grant.id
+
+            manifest = owner_service.context_manifest([shared])
+            owner_service.assert_context_current(
+                manifest,
+                agent_id="orbit.researcher",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+                provider_dispatch=True,
+            )
+            displayed = owner_service.context_for_display(
+                manifest,
+                agent_id="orbit.researcher",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            assert displayed[0]["available"] is True
+            assert displayed[0]["shared_from_agent_id"] == "orbit.developer"
+            assert displayed[0]["share_grant_id"] == grant.id
+
+            wrong_recipient = owner_service.retrieve_agent_context(
+                "ORBIT Python review checklist",
+                agent_id="orbit.desktop",
+                specialization="desktop",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            assert source_memory.id not in {item.memory.id for item in wrong_recipient}
+            with pytest.raises(LookupError, match="Memory not found"):
+                MemoryService(db, owner_id="different-owner").create_agent_share_grant(payload)
+
+            audits = db.scalars(select(ToolExecution).where(
+                ToolExecution.tool_name.like("memory_share:%")
+            )).all()
+            assert any(row.tool_name == "memory_share:granted" for row in audits)
+            assert all(source_memory.content not in row.input_json + row.output_json for row in audits)
+            assert all(grant.memory_content_sha256 not in row.input_json + row.output_json for row in audits)
+            read_audits = db.scalars(select(ToolExecution).where(
+                ToolExecution.tool_name == "policy:memory_read"
+            )).all()
+            assert any(grant.id in row.input_json for row in read_audits)
+            assert all(source_memory.content not in row.input_json + row.output_json for row in read_audits)
+    finally:
+        engine.dispose()
+
+
+def test_agent_memory_share_expiry_revocation_and_memory_revoke(tmp_path: Path) -> None:
+    engine, session_maker = _session_maker(tmp_path, "agent_memory_share_lifecycle.db")
+    try:
+        with session_maker() as db:
+            service = MemoryService(db, owner_id="owner")
+            memory = service.create_memory(MemoryCreate(
+                memory_type="note",
+                memory_scope="agent",
+                agent_id="orbit.developer",
+                content="ORBIT source agent checklist for Python review.",
+                is_private=True,
+            ))
+            payload = AgentMemoryShareCreate(
+                memory_id=memory.id,
+                recipient_agent_id="orbit.researcher",
+                expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+            )
+            expired_grant = service.create_agent_share_grant(payload)
+            retrieved = service.retrieve_agent_context(
+                "ORBIT Python review checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            manifest = service.context_manifest(retrieved)
+            expired_grant.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+            assert memory.id not in {
+                item.memory.id for item in service.retrieve_agent_context(
+                    "ORBIT Python review checklist",
+                    agent_id="orbit.researcher",
+                    specialization="research",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+            }
+            with pytest.raises(PermissionError, match="grant expired"):
+                service.assert_context_current(
+                    manifest,
+                    agent_id="orbit.researcher",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+
+            active_grant = service.create_agent_share_grant(payload)
+            assert active_grant.id != expired_grant.id
+            service.revoke_agent_share_grant(active_grant.id)
+            assert service.revoke_agent_share_grant(active_grant.id).revoked_at is not None
+            assert memory.id not in {
+                item.memory.id for item in service.retrieve_agent_context(
+                    "ORBIT Python review checklist",
+                    agent_id="orbit.researcher",
+                    specialization="research",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+            }
+            memory_revoke_grant = service.create_agent_share_grant(payload)
+            service.revoke_memory(memory.id)
+            assert db.get(AgentMemoryShareGrant, memory_revoke_grant.id).revoked_at is not None
+            assert next(
+                item for item in service.list_agent_share_grants()
+                if item["id"] == memory_revoke_grant.id
+            )["status"] == "revoked"
+    finally:
+        engine.dispose()
+
+
+def test_agent_memory_sharing_revalidates_registry_privacy_and_credentials(tmp_path: Path) -> None:
+    engine, session_maker = _session_maker(tmp_path, "agent_memory_share_revalidate.db")
+    try:
+        with session_maker() as db:
+            service = MemoryService(db, owner_id="owner")
+            memory = service.create_memory(MemoryCreate(
+                memory_type="note",
+                memory_scope="agent",
+                agent_id="orbit.developer",
+                content="ORBIT developer local checklist for coding reviews.",
+                is_private=True,
+            ))
+            grant = service.create_agent_share_grant(AgentMemoryShareCreate(
+                memory_id=memory.id,
+                recipient_agent_id="orbit.researcher",
+                expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+            ))
+            local = service.retrieve_agent_context(
+                "ORBIT local coding review checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            assert memory.id in {item.memory.id for item in local}
+            manifest = service.context_manifest(local)
+            cloud = service.retrieve_agent_context(
+                "ORBIT local coding review checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="cloud_allowed",
+                memory_access="owner_memory",
+            )
+            assert memory.id not in {item.memory.id for item in cloud}
+
+            base_registry = get_agent_registry()
+            source_definition = base_registry.resolve("orbit.developer")
+            changed_source = replace(
+                source_definition,
+                version=source_definition.version + 1,
+                description=source_definition.description + " revised",
+            )
+            stale_registry = AgentRegistry(tuple(
+                item for item in base_registry.list_current()
+                if item.agent_id != changed_source.agent_id
+            ) + (changed_source,))
+            assert service.retrieve_agent_context(
+                "ORBIT local coding review checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+                registry=stale_registry,
+            ) == []
+            with pytest.raises(PermissionError, match="grant expired"):
+                service.assert_context_current(
+                    manifest,
+                    agent_id="orbit.researcher",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                    registry=stale_registry,
+                )
+            assert next(
+                item for item in service.list_agent_share_grants(registry=stale_registry)
+                if item["id"] == grant.id
+            )["status"] == "stale"
+
+            recipient_definition = base_registry.resolve("orbit.researcher")
+            no_memory_recipient = replace(
+                recipient_definition,
+                version=recipient_definition.version + 1,
+                memory_access="none",
+            )
+            no_access_registry = AgentRegistry(tuple(
+                item for item in base_registry.list_current()
+                if item.agent_id != no_memory_recipient.agent_id
+            ) + (no_memory_recipient,))
+            with pytest.raises(PermissionError, match="authorized for owner-memory"):
+                service.create_agent_share_grant(
+                    AgentMemoryShareCreate(
+                        memory_id=memory.id,
+                        recipient_agent_id="orbit.researcher",
+                        expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+                    ),
+                    registry=no_access_registry,
+                )
+            assert service.retrieve_agent_context(
+                "ORBIT local coding review checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="local_only",
+                memory_access="none",
+            ) == []
+
+            memory.is_private = False
+            db.commit()
+            assert memory.id not in {
+                item.memory.id for item in service.retrieve_agent_context(
+                    "ORBIT local coding review checklist",
+                    agent_id="orbit.researcher",
+                    specialization="research",
+                    privacy_ceiling="cloud_allowed",
+                    memory_access="owner_memory",
+                )
+            }
+            memory.is_private = True
+            db.commit()
+            memory.content = "API_KEY: sk-example-credential-value"
+            db.commit()
+            assert memory.id not in {
+                item.memory.id for item in service.retrieve_agent_context(
+                    "ORBIT local coding review checklist",
+                    agent_id="orbit.researcher",
+                    specialization="research",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+            }
+            with pytest.raises(PermissionError):
+                service.assert_context_current(
+                    manifest,
+                    agent_id="orbit.researcher",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+    finally:
+        engine.dispose()
+
+
+def test_agent_memory_share_revocation_race_and_emergency_stop_block_dispatch(tmp_path: Path) -> None:
+    from app.security.emergency_stop import trigger_emergency_stop
+
+    engine, session_maker = _session_maker(tmp_path, "agent_memory_share_dispatch.db")
+    try:
+        with session_maker() as db:
+            service = MemoryService(db, owner_id="owner")
+            memory = service.create_memory(MemoryCreate(
+                memory_type="note",
+                memory_scope="agent",
+                agent_id="orbit.developer",
+                content="ORBIT developer local checklist for secure Python code.",
+                is_private=True,
+            ))
+            grant = service.create_agent_share_grant(AgentMemoryShareCreate(
+                memory_id=memory.id,
+                recipient_agent_id="orbit.researcher",
+                expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+            ))
+            retrieved = service.retrieve_agent_context(
+                "ORBIT secure Python checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            manifest = service.context_manifest(retrieved)
+
+            def revoke_concurrently() -> None:
+                with session_maker() as concurrent_db:
+                    MemoryService(concurrent_db, owner_id="owner").revoke_agent_share_grant(grant.id)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(revoke_concurrently).result()
+            with pytest.raises(PermissionError, match="grant expired"):
+                service.assert_context_current(
+                    manifest,
+                    agent_id="orbit.researcher",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                    provider_dispatch=True,
+                )
+
+            second_grant = service.create_agent_share_grant(AgentMemoryShareCreate(
+                memory_id=memory.id,
+                recipient_agent_id="orbit.researcher",
+                expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+            ))
+            second_retrieval = service.retrieve_agent_context(
+                "ORBIT secure Python checklist",
+                agent_id="orbit.researcher",
+                specialization="research",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            second_manifest = service.context_manifest(second_retrieval)
+            trigger_emergency_stop(db, reason="Stop before shared-memory dispatch")
+            with pytest.raises(PermissionError, match="Emergency Stop is active"):
+                service.retrieve_agent_context(
+                    "ORBIT secure Python checklist",
+                    agent_id="orbit.researcher",
+                    specialization="research",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+            with pytest.raises(PermissionError, match="Emergency Stop is active"):
+                service.assert_context_current(
+                    second_manifest,
+                    agent_id="orbit.researcher",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                    provider_dispatch=True,
+                )
+            assert db.get(AgentMemoryShareGrant, second_grant.id).revoked_at is None
     finally:
         engine.dispose()
 
