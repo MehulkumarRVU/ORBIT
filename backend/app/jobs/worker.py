@@ -21,18 +21,28 @@ from app.agents.parent_resumption import (
     authorize_claimed_parent_resume,
     reconcile_parent_resumptions,
 )
+from app.agents.plan_execution import (
+    next_approved_plan_child_job,
+    reconcile_plan_children,
+    record_plan_child_outcome,
+    record_plan_root_outcome,
+)
 from app.agents.registry import AgentRegistry, get_agent_registry
 from app.intelligence.router import get_router
 from app.jobs.delegated_claims import (
+    DelegatedChildClaimError,
     DelegatedChildExecutionAuthorization,
     DelegatedChildWorkerClaim,
     claim_authorized_child_for_worker,
+    claim_delegated_child_job,
+    authorize_delegated_child_execution,
 )
 from app.jobs.fencing import JobLeaseFence
 from app.jobs.service import _event, utcnow
 from app.core.config import get_settings
 from app.models.entities import (
     AgentDelegation,
+    AgentDelegationJobClaim,
     AgentDelegationRequest,
     AgentExecution,
     AgentExecutionCheckpoint,
@@ -763,6 +773,11 @@ class JobWorker:
 
     async def process_once(self) -> bool:
         await asyncio.to_thread(
+            reconcile_plan_children,
+            self.session_factory,
+            registry=self.agent_registry,
+        )
+        await asyncio.to_thread(
             reconcile_parent_resumptions,
             self.session_factory,
             registry=self.agent_registry,
@@ -835,12 +850,75 @@ class JobWorker:
         return True
 
     def _claim_authorized_child_one(self) -> DelegatedChildWorkerClaim | None:
+        claim = self._claim_ready_authorized_child()
+        if claim is not None:
+            return claim
+        with self.session_factory() as db:
+            candidate = next_approved_plan_child_job(db)
+        if candidate is None:
+            return None
+        job_id, owner_id = candidate
+        try:
+            child_claim = claim_delegated_child_job(
+                self.session_factory,
+                job_id=job_id,
+                owner_id=owner_id,
+                registry=self.agent_registry,
+                lease_seconds=self.lease_seconds,
+            )
+        except DelegatedChildClaimError:
+            with self.session_factory() as db:
+                persisted = db.get(AgentDelegationJobClaim, job_id)
+                job = db.get(BackgroundJob, job_id)
+                if (
+                    persisted is not None
+                    and persisted.owner_id == owner_id
+                    and persisted.lease_expires_at > utcnow()
+                    and job is not None
+                    and job.owner_id == owner_id
+                    and job.state == "queued"
+                ):
+                    return None
+            raise
+        authorize_delegated_child_execution(
+            self.session_factory,
+            job_id=job_id,
+            owner_id=owner_id,
+            claim_token=child_claim.token,
+            claim_generation=child_claim.generation,
+            registry=self.agent_registry,
+        )
+        return self._claim_ready_authorized_child()
+
+    def _claim_ready_authorized_child(self) -> DelegatedChildWorkerClaim | None:
         token = f"{self.worker_id}:{uuid4()}"
         return claim_authorized_child_for_worker(
             self.session_factory,
             registry=self.agent_registry,
             worker_token=token,
             lease_seconds=self.lease_seconds,
+        )
+
+    def _record_plan_child_outcome(
+        self,
+        db: Session,
+        fence: JobLeaseFence,
+        status: str,
+        classification: str,
+    ) -> None:
+        identity = fence.delegated_identity
+        if identity is None:
+            return
+        request_id, delegation_id, task_id, execution_id = identity
+        record_plan_child_outcome(
+            db,
+            request_id=request_id,
+            delegation_id=delegation_id,
+            task_id=task_id,
+            execution_id=execution_id,
+            owner_id=fence.owner_id,
+            status=status,
+            classification=classification,
         )
 
     def _claim_one(self) -> tuple[str, str, int, str] | None:
@@ -1050,10 +1128,14 @@ class JobWorker:
                         self._finalize_delegated_records(
                             db, fence, "cancelled", "cancelled", "Cancellation reached a cooperative boundary.", now,
                         )
+                        self._record_plan_child_outcome(db, fence, "cancelled", "cancelled")
                     elif job_type == "agent_task_execution":
                         self._settle_parent_resume_for_job(
                             db, job_id=job_id, owner_id=owner_id, generation=generation,
                             status="cancelled", classification="cancelled", now=now,
+                        )
+                        record_plan_root_outcome(
+                            db, job_id=job_id, owner_id=owner_id, status="cancelled", classification="cancelled",
                         )
                     db.add(BackgroundJobEvent(job_id=job_id, owner_id=owner_id, event_type="cancelled", detail="Cancellation reached a cooperative boundary."))
                     db.commit()
@@ -1081,10 +1163,15 @@ class JobWorker:
                                 db, fence, "cancelled", "cancelled_by_shutdown",
                                 "Worker shutdown reached a cooperative boundary.", now,
                             )
+                            self._record_plan_child_outcome(db, fence, "cancelled", "cancelled_by_shutdown")
                         elif job_type == "agent_task_execution":
                             self._settle_parent_resume_for_job(
                                 db, job_id=job_id, owner_id=owner_id, generation=generation,
                                 status="cancelled", classification="worker_shutdown", now=now,
+                            )
+                            record_plan_root_outcome(
+                                db, job_id=job_id, owner_id=owner_id,
+                                status="cancelled", classification="worker_shutdown",
                             )
                         db.add(BackgroundJobEvent(
                             job_id=job_id, owner_id=owner_id, event_type="cancelled_by_shutdown",
@@ -1123,10 +1210,15 @@ class JobWorker:
                         self._finalize_delegated_records(
                             db, fence, "failed", timeout_classification, timeout_summary, now,
                         )
+                        self._record_plan_child_outcome(db, fence, "failed", timeout_classification)
                     elif job_type == "agent_task_execution":
                         self._settle_parent_resume_for_job(
                             db, job_id=job_id, owner_id=owner_id, generation=generation,
                             status="failed", classification=timeout_classification, now=now,
+                        )
+                        record_plan_root_outcome(
+                            db, job_id=job_id, owner_id=owner_id,
+                            status="failed", classification=timeout_classification,
                         )
                     db.add(
                         BackgroundJobEvent(
@@ -1201,10 +1293,16 @@ class JobWorker:
                     self._finalize_delegated_records(
                         db, fence, target, classification, summary, now,
                     )
+                if job_type == DELEGATED_CHILD_JOB_TYPE:
+                    self._record_plan_child_outcome(db, fence, target, classification)
                 elif job_type == "agent_task_execution":
                     self._settle_parent_resume_for_job(
                         db, job_id=job_id, owner_id=owner_id, generation=generation,
                         status=target, classification=classification, now=now,
+                    )
+                    record_plan_root_outcome(
+                        db, job_id=job_id, owner_id=owner_id,
+                        status=target, classification=classification,
                     )
                 db.add(
                     BackgroundJobEvent(

@@ -673,3 +673,15 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 - Revocation before admission terminalizes queued root jobs and requests cancellation for running root jobs. Approval expiry blocks new admission. No new public delegation endpoint, worker child-claim path, parent-resumption mechanism, parallel inference, or unrestricted recursion was added.
 - Focused approval/decomposition/delegation/API tests: **177 passed in 114.55s**. Full backend suite: **336 passed in 183.59s**, exit code 0, using a writable pytest cache and temporary directory under `%TEMP%`. Desktop tests: **19 passed**; `npm run build` succeeded; `git diff --check` passed.
 - Report: `docs/audits/P2_2_4_7_M3_3_PLAN_APPROVAL_ADMISSION.md`.
+
+## P2.2.4.7 M3.4 — Controlled multi-agent execution orchestration
+
+**Status:** Implemented and verified for the existing local, sequential SQLite worker scope. This is not a production-readiness certification.
+
+- Connected admitted M3.3 plans to the existing M2 delegated claim, authorization, lease, checkpoint, execution, and verified parent-resumption lifecycle. Only the earliest dependency-ready child advances; its predecessor must have a verified successful terminal result.
+- Added revalidation at child boundaries for owner, approved plan binding, agent registry fingerprints, permissions/privacy, dependencies, Emergency Stop, and SecurityAuthority. Failed, cancelled, stale, or inconsistent work stops queued descendants. No automatic replay is permitted for uncertain external side effects.
+- Added idempotent plan reconciliation, safe owner-scoped execution status, and desktop status/progress display. Approval and admission remain explicit separate actions. No new tables, migrations, dependencies, public delegation API, or second execution engine were added.
+- Fixed parent yield checkpoint identity to retain the actual step ID rather than its list index; verified parent resumption requires the exact persisted step/result provenance.
+- Focused plan/API integration tests: **22 passed in 24.31s**, exit code 0. Full backend suite: **341 passed in 275.67s**, exit code 0, using writable temporary pytest cache, basetemp, and SQLite paths. Desktop tests: **20 passed** across 3 files; `npx tsc --noEmit` and production `npm run build` passed; `git diff --check` passed.
+- **Recommendation: GO for M3.4 within the single-process sequential SQLite scope.** Distributed workers, parallel inference, automatic approval, and replay of uncertain side effects are not covered or authorized.
+- Report: `docs/audits/P2_2_4_7_M3_4_CONTROLLED_ORCHESTRATION.md`.

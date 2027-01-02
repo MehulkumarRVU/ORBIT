@@ -1,6 +1,7 @@
 import type {
   AgentTask,
   ApprovalRequest,
+  DecompositionPlanExecution,
   ApprovalRequestInput,
   ChatResponse,
   ChatLanguagePreference,
@@ -220,6 +221,10 @@ export const orbitApi = {
       method: "POST",
       body: JSON.stringify({ plan_fingerprint: planFingerprint, decision }),
     }),
+  getAgentPlanExecutionStatus: (taskId: string) =>
+    request<DecompositionPlanExecution>(
+      `/agent/tasks/${encodeURIComponent(taskId)}/decomposition/status`
+    ),
   createAgentExecutionJob: (taskId: string, idempotencyKey: string) =>
     request<{ id: string; state: string }>("/jobs", {
       method: "POST",

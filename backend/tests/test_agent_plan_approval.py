@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -19,6 +20,7 @@ from app.agents.plan_approval import (
     decide_decomposition_plan,
     persist_proposed_plan_approval,
 )
+from app.agents.plan_execution import decomposition_execution_status
 from app.agents.registry import (
     DEFAULT_AGENT_DEFINITIONS,
     KNOWN_CAPABILITIES,
@@ -28,7 +30,8 @@ from app.agents.registry import (
 )
 from app.core.database import create_db_engine, init_db
 from app.jobs.service import JobConflictError, JobService
-from app.jobs.worker import JobWorker
+from app.jobs.delegated_claims import DelegatedChildClaimError, claim_delegated_child_job
+from app.jobs.worker import JobExecutionError, JobWorker
 from app.models.entities import (
     AgentDelegation,
     AgentDelegationRequest,
@@ -38,6 +41,8 @@ from app.models.entities import (
     AgentPlanApproval,
     AgentPlanEvent,
     AgentTask,
+    AgentParentResume,
+    AgentDelegationJobClaim,
     BackgroundJob,
     DailyPolicyLimit,
 )
@@ -95,6 +100,16 @@ def _decide(db, task: AgentTask, fingerprint: str, decision: str = "approve", re
         db, task_id=task.id, owner_id=task.owner_id, plan_fingerprint=fingerprint,
         decision=decision, registry=registry or get_agent_registry(),
     )
+
+
+def _manual_child_router():
+    class LocalRouter:
+        async def generate_with_offline_fallback(self, _messages, **_options):
+            return SimpleNamespace(result=SimpleNamespace(
+                text='[{"id":1,"title":"Report","tool":null,"arguments":{},"requires_approval":false}]'
+            ))
+
+    return LocalRouter()
 
 
 def test_approval_is_explicit_and_does_not_create_children_or_jobs(tmp_path: Path) -> None:
@@ -433,6 +448,277 @@ def test_explicit_root_job_atomically_admits_the_exact_approved_batch(tmp_path: 
                 AgentPlanEvent.approval_id == approval.id,
                 AgentPlanEvent.event_type == "admitted",
             )) is not None
+    finally:
+        engine.dispose()
+
+
+def test_admitted_plan_executes_one_dependency_ready_child_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory = _db(tmp_path)
+    try:
+        with factory() as db:
+            task, approval = _create_proposed(db, owner_id="sequential-plan-owner")
+            db.add(DailyPolicyLimit(
+                action_type="agent_delegate", max_per_day=10, used_today=0,
+                quota_date=utcnow().date().isoformat(), enabled=True,
+            ))
+            db.commit()
+            _decide(db, task, task.decomposition_fingerprint)
+            root_job = JobService(db, max_pending=10).create_agent_execution(
+                owner_id=task.owner_id,
+                task_id=task.id,
+                approval_ids=[],
+                idempotency_key="sequential-plan-admit-01",
+            )
+            plan_items = json.loads(task.decomposition_json)["tasks"]
+
+        registry = get_agent_registry()
+        worker = JobWorker(factory, lease_seconds=120, agent_registry=registry)
+        monkeypatch.setattr("app.jobs.worker.get_router", _manual_child_router)
+        assert asyncio.run(worker.process_once()) is True
+
+        with factory() as db:
+            admitted_approval = db.get(AgentPlanApproval, approval.id)
+            edges = list(db.scalars(select(AgentDelegation).where(
+                AgentDelegation.request_id == admitted_approval.admission_request_id,
+            ).order_by(AgentDelegation.child_ordinal)).all())
+            assert len(edges) == 2
+            with pytest.raises(DelegatedChildClaimError, match="dependencies are incomplete"):
+                claim_delegated_child_job(
+                    factory,
+                    job_id=edges[1].child_job_id,
+                    owner_id=task.owner_id,
+                    registry=registry,
+                )
+            status = decomposition_execution_status(db, task_id=task.id, owner_id=task.owner_id)
+            assert status["orchestration_status"] == "queued"
+            assert status["current_subtask_id"] == plan_items[0]["id"]
+            assert [item["status"] for item in status["tasks"]] == ["pending", "pending"]
+
+        assert asyncio.run(worker.process_once()) is True
+        with factory() as db:
+            status = decomposition_execution_status(db, task_id=task.id, owner_id=task.owner_id)
+            parent = db.get(AgentTask, task.id)
+            assert status["current_subtask_id"] == plan_items[1]["id"]
+            assert [item["status"] for item in status["tasks"]] == ["completed", "pending"]
+            assert parent is not None and parent.status == "waiting_children"
+
+        assert asyncio.run(worker.process_once()) is True
+        from app.agents.parent_resumption import reconcile_parent_resumptions
+
+        assert reconcile_parent_resumptions(
+            factory,
+            registry=registry,
+            max_pending=10,
+            execution_timeout_seconds=900,
+        ) == 1
+        assert reconcile_parent_resumptions(
+            factory,
+            registry=registry,
+            max_pending=10,
+            execution_timeout_seconds=900,
+        ) == 0
+        with factory() as db:
+            resume = db.scalar(select(AgentParentResume).where(
+                AgentParentResume.parent_task_id == task.id,
+            ))
+            assert resume is not None and resume.state == "queued"
+            assert db.get(BackgroundJob, root_job.id).state == "queued"
+
+        assert asyncio.run(worker.process_once()) is True
+        assert asyncio.run(worker.process_once()) is False
+        with factory() as db:
+            status = decomposition_execution_status(db, task_id=task.id, owner_id=task.owner_id)
+            assert status["approval_status"] == "approved"
+            assert status["orchestration_status"] == "completed"
+            assert [item["status"] for item in status["tasks"]] == ["completed", "completed"]
+            assert db.get(AgentTask, task.id).status == "completed"
+            assert db.get(AgentParentResume, resume.id).state == "succeeded"
+            assert db.scalar(select(func.count()).select_from(AgentPlanEvent).where(
+                AgentPlanEvent.approval_id == approval.id,
+                AgentPlanEvent.event_type == "orchestration_completed",
+            )) == 1
+    finally:
+        engine.dispose()
+
+
+def test_failed_plan_child_cancels_dependents_and_never_resumes_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, factory = _db(tmp_path)
+    try:
+        with factory() as db:
+            task, approval = _create_proposed(db, owner_id="failed-plan-owner")
+            db.add(DailyPolicyLimit(
+                action_type="agent_delegate", max_per_day=10, used_today=0,
+                quota_date=utcnow().date().isoformat(), enabled=True,
+            ))
+            db.commit()
+            _decide(db, task, task.decomposition_fingerprint)
+            JobService(db, max_pending=10).create_agent_execution(
+                owner_id=task.owner_id,
+                task_id=task.id,
+                approval_ids=[],
+                idempotency_key="failed-plan-admit-01",
+            )
+
+        def fail_child(_self, *_args, **_kwargs):
+            raise JobExecutionError("delegated_child_failed", "Child execution failed.")
+
+        monkeypatch.setattr(JobWorker, "_execute_delegated_child_task", fail_child)
+        worker = JobWorker(factory, lease_seconds=120, agent_registry=get_agent_registry())
+        assert asyncio.run(worker.process_once()) is True
+        assert asyncio.run(worker.process_once()) is True
+        assert asyncio.run(worker.process_once()) is False
+
+        with factory() as db:
+            children = list(db.scalars(select(AgentDelegation).where(
+                AgentDelegation.owner_id == task.owner_id,
+            ).order_by(AgentDelegation.child_ordinal)).all())
+            jobs = [db.get(BackgroundJob, edge.child_job_id) for edge in children]
+            assert [job.state for job in jobs if job is not None] == ["failed", "cancelled"]
+            assert db.get(AgentTask, task.id).status == "cancelled"
+            resume = db.scalar(select(AgentParentResume).where(
+                AgentParentResume.parent_task_id == task.id,
+            ))
+            assert resume is not None and resume.state == "cancelled"
+            status = decomposition_execution_status(db, task_id=task.id, owner_id=task.owner_id)
+            assert status["orchestration_status"] == "cancelled"
+            assert [item["status"] for item in status["tasks"]] == ["failed", "cancelled"]
+            assert "dependent" in status["tasks"][1]["safe_failure_explanation"]
+            assert db.scalar(select(func.count()).select_from(AgentPlanEvent).where(
+                AgentPlanEvent.approval_id == approval.id,
+                AgentPlanEvent.event_type == "orchestration_cancelled",
+            )) == 1
+    finally:
+        engine.dispose()
+
+
+def test_plan_mutation_after_admission_stops_all_unstarted_children(tmp_path: Path) -> None:
+    engine, factory = _db(tmp_path)
+    try:
+        with factory() as db:
+            task, _approval = _create_proposed(db, owner_id="stale-plan-owner")
+            db.add(DailyPolicyLimit(
+                action_type="agent_delegate", max_per_day=10, used_today=0,
+                quota_date=utcnow().date().isoformat(), enabled=True,
+            ))
+            db.commit()
+            _decide(db, task, task.decomposition_fingerprint)
+            JobService(db, max_pending=10).create_agent_execution(
+                owner_id=task.owner_id,
+                task_id=task.id,
+                approval_ids=[],
+                idempotency_key="stale-plan-admit-01",
+            )
+        worker = JobWorker(factory, lease_seconds=120, agent_registry=get_agent_registry())
+        assert asyncio.run(worker.process_once()) is True
+
+        with factory() as db:
+            root = db.get(AgentTask, task.id)
+            changed_plan = json.loads(root.decomposition_json)
+            changed_plan["tasks"][0]["description"] = "Modified after approval."
+            root.decomposition_json = json.dumps(changed_plan, sort_keys=True, separators=(",", ":"))
+            db.commit()
+
+        assert asyncio.run(worker.process_once()) is False
+        with factory() as db:
+            children = list(db.scalars(select(AgentDelegation).where(
+                AgentDelegation.owner_id == task.owner_id,
+            )).all())
+            assert children
+            assert all(db.get(BackgroundJob, edge.child_job_id).state == "cancelled" for edge in children)
+            assert db.get(AgentTask, task.id).status == "failed"
+            assert db.scalar(select(AgentDelegationJobClaim.job_id)) is None
+            status = decomposition_execution_status(db, task_id=task.id, owner_id=task.owner_id)
+            assert status["orchestration_status"] == "blocked"
+            assert "could not be verified" in status["safe_failure_explanation"]
+    finally:
+        engine.dispose()
+
+
+def test_emergency_stop_cancels_admitted_plan_before_child_execution(tmp_path: Path) -> None:
+    engine, factory = _db(tmp_path)
+    try:
+        with factory() as db:
+            task, approval = _create_proposed(db, owner_id="stopped-plan-owner")
+            db.add(DailyPolicyLimit(
+                action_type="agent_delegate", max_per_day=10, used_today=0,
+                quota_date=utcnow().date().isoformat(), enabled=True,
+            ))
+            db.commit()
+            _decide(db, task, task.decomposition_fingerprint)
+            JobService(db, max_pending=10).create_agent_execution(
+                owner_id=task.owner_id,
+                task_id=task.id,
+                approval_ids=[],
+                idempotency_key="stopped-plan-admit-01",
+            )
+        worker = JobWorker(factory, lease_seconds=120, agent_registry=get_agent_registry())
+        assert asyncio.run(worker.process_once()) is True
+
+        with factory() as db:
+            admitted_approval = db.get(AgentPlanApproval, approval.id)
+            request_id = admitted_approval.admission_request_id
+            trigger_emergency_stop(db, "stop admitted plan", "test owner")
+
+        assert asyncio.run(worker.process_once()) is False
+        with factory() as db:
+            edges = list(db.scalars(select(AgentDelegation).where(
+                AgentDelegation.request_id == request_id,
+            )).all())
+            assert len(edges) == 2
+            assert all(db.get(BackgroundJob, edge.child_job_id).state == "cancelled" for edge in edges)
+            assert all(db.get(AgentTask, edge.child_task_id).status == "cancelled" for edge in edges)
+            assert db.get(AgentTask, task.id).status == "cancelled"
+            status = decomposition_execution_status(db, task_id=task.id, owner_id=task.owner_id)
+            assert status["orchestration_status"] == "cancelled"
+            assert status["safe_failure_explanation"] == "Execution was stopped by Emergency Stop."
+            assert db.scalar(select(func.count()).select_from(AgentPlanEvent).where(
+                AgentPlanEvent.approval_id == approval.id,
+                AgentPlanEvent.event_type == "orchestration_cancelled",
+            )) == 1
+    finally:
+        engine.dispose()
+
+
+def test_registry_fingerprint_change_after_admission_blocks_child_execution(tmp_path: Path) -> None:
+    engine, factory = _db(tmp_path)
+    try:
+        with factory() as db:
+            task, _approval = _create_proposed(db, owner_id="changed-registry-plan-owner")
+            db.add(DailyPolicyLimit(
+                action_type="agent_delegate", max_per_day=10, used_today=0,
+                quota_date=utcnow().date().isoformat(), enabled=True,
+            ))
+            db.commit()
+            _decide(db, task, task.decomposition_fingerprint)
+            JobService(db, max_pending=10).create_agent_execution(
+                owner_id=task.owner_id,
+                task_id=task.id,
+                approval_ids=[],
+                idempotency_key="changed-registry-admit-01",
+            )
+        admission_worker = JobWorker(factory, lease_seconds=120, agent_registry=get_agent_registry())
+        assert asyncio.run(admission_worker.process_once()) is True
+
+        researcher = next(item for item in DEFAULT_AGENT_DEFINITIONS if item.agent_id == "orbit.researcher")
+        changed_registry = AgentRegistry((*DEFAULT_AGENT_DEFINITIONS, replace(researcher, version=2)))
+        changed_worker = JobWorker(factory, lease_seconds=120, agent_registry=changed_registry)
+        assert asyncio.run(changed_worker.process_once()) is False
+
+        with factory() as db:
+            children = list(db.scalars(select(AgentDelegation).where(
+                AgentDelegation.owner_id == task.owner_id,
+            )).all())
+            assert len(children) == 2
+            assert all(db.get(BackgroundJob, edge.child_job_id).state == "cancelled" for edge in children)
+            assert all(db.get(AgentExecution, edge.child_execution_id).status == "cancelled" for edge in children)
+            status = decomposition_execution_status(db, task_id=task.id, owner_id=task.owner_id)
+            assert status["orchestration_status"] == "failed"
+            assert "agent or permission state" in status["safe_failure_explanation"]
+            assert db.scalar(select(AgentDelegationJobClaim.job_id)) is None
     finally:
         engine.dispose()
 

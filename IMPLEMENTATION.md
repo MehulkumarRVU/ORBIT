@@ -20,3 +20,9 @@
 - Prefer local-first, zero-cost implementations.
 - Require confirmation gates for sensitive actions.
 - Keep `PRD.md`, `TECH.md`, `IMPLEMENTATION.md`, and `docs/development/PROJECT_STATUS.md` in sync.
+
+## Agent orchestration milestones
+
+- M2.1-M2.5: durable, sequential delegated execution and verified parent resumption.
+- M3.1-M3.3: deterministic routing, proposed decomposition, explicit approval, and separate atomic admission.
+- M3.4: controlled sequential execution of admitted plans through the existing M2 worker lifecycle, with owner-scoped progress and no automatic approval or admission.

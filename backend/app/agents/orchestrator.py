@@ -1010,6 +1010,13 @@ class AgentOrchestrator:
             ))
             if approval is None or approval.status != "approved":
                 raise PermissionError("The persisted decomposition approval is unavailable.")
+            if (
+                not steps
+                or not isinstance(steps[0], dict)
+                or type(steps[0].get("id")) is not int
+            ):
+                raise PermissionError("Approved decomposition root step is malformed.")
+            persist_background_checkpoint("ready", 0, int(steps[0]["id"]))
             try:
                 result = admit_children(
                     execution_fence.session_factory,

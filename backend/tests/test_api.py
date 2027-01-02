@@ -444,6 +444,11 @@ def test_decomposition_approval_api_requires_exact_fingerprint_and_separate_job_
     assert body["decomposition_status"] == "proposed"
     task_id = body["id"]
     fingerprint = body["decomposition_fingerprint"]
+    proposed_status = client.get(f"/api/v1/agent/tasks/{task_id}/decomposition/status")
+    assert proposed_status.status_code == 200
+    assert proposed_status.json()["approval_status"] == "proposed"
+    assert proposed_status.json()["orchestration_status"] == "not_started"
+    assert [item["status"] for item in proposed_status.json()["tasks"]] == ["pending", "pending"]
     assert client.post(
         "/api/v1/jobs", json={"task_id": task_id, "approval_ids": []},
         headers={"Idempotency-Key": "m33-plan-before-approval"},
@@ -457,6 +462,10 @@ def test_decomposition_approval_api_requires_exact_fingerprint_and_separate_job_
     assert approved.status_code == 200
     assert approved.json()["status"] == "approved"
     assert client.get("/api/v1/jobs").json() == []
+    approved_status = client.get(f"/api/v1/agent/tasks/{task_id}/decomposition/status")
+    assert approved_status.status_code == 200
+    assert approved_status.json()["approval_status"] == "approved"
+    assert approved_status.json()["orchestration_status"] == "not_started"
 
     root_job = client.post(
         "/api/v1/jobs", json={"task_id": task_id, "approval_ids": []},
@@ -469,6 +478,9 @@ def test_decomposition_approval_api_requires_exact_fingerprint_and_separate_job_
     )
     assert repeated.status_code == 202
     assert repeated.json()["id"] == root_job.json()["id"]
+    admitting_status = client.get(f"/api/v1/agent/tasks/{task_id}/decomposition/status")
+    assert admitting_status.status_code == 200
+    assert admitting_status.json()["orchestration_status"] == "admitting"
     events = client.get(f"/api/v1/agent/tasks/{task_id}/decomposition/events")
     assert events.status_code == 200
     assert [event["event_type"] for event in events.json()] == ["proposed", "approved"]

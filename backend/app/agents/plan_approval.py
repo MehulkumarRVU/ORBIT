@@ -480,3 +480,4 @@ def mark_plan_admitted(
     current = db.get(AgentPlanApproval, approval_id, populate_existing=True)
     assert current is not None
     append_plan_event(db, current, "admitted", detail={"request_id": request_id})
+    append_plan_event(db, current, "orchestration_started", detail={"request_id": request_id})

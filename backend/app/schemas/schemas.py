@@ -207,6 +207,28 @@ class DecompositionPlanEventOut(BaseModel):
     created_at: datetime
 
 
+class DecompositionPlanExecutionTaskOut(BaseModel):
+    plan_task_id: str
+    child_task_id: str | None = None
+    execution_order: int
+    assigned_agent_id: str
+    registry_version: int
+    status: Literal["pending", "running", "completed", "failed", "cancelled"]
+    safe_failure_explanation: str | None = None
+
+
+class DecompositionPlanExecutionOut(BaseModel):
+    root_task_id: str
+    plan_fingerprint: str
+    approval_status: Literal["proposed", "approved", "rejected", "expired", "revoked"]
+    orchestration_status: Literal[
+        "not_started", "admitting", "queued", "running", "completed", "failed", "cancelled", "blocked",
+    ]
+    current_subtask_id: str | None = None
+    safe_failure_explanation: str | None = None
+    tasks: list[DecompositionPlanExecutionTaskOut]
+
+
 class AgentTaskOut(ORMBase):
     id: str
     owner_id: str = "owner"

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.agents.orchestrator import AgentOrchestrator
 from app.agents.decomposition import TaskDecompositionError
 from app.agents.plan_approval import PlanApprovalError, decide_decomposition_plan
+from app.agents.plan_execution import PlanExecutionError, decomposition_execution_status
 from app.agents.registry import definition_fingerprint, get_agent_registry
 from app.core.database import get_db
 from app.intelligence.router import get_router
@@ -21,6 +22,7 @@ from app.schemas.schemas import (
     AgentTaskExecutionJobRequest,
     DecompositionPlanApprovalOut,
     DecompositionPlanEventOut,
+    DecompositionPlanExecutionOut,
     DecompositionPlanDecisionRequest,
     BackgroundJobOut,
     JobWorkerHealthOut,
@@ -199,6 +201,25 @@ def list_agent_decomposition_events(
             created_at=event.created_at,
         ))
     return result
+
+
+@router.get(
+    "/agent/tasks/{task_id}/decomposition/status",
+    response_model=DecompositionPlanExecutionOut,
+)
+def get_agent_decomposition_execution_status(
+    task_id: str,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> DecompositionPlanExecutionOut:
+    owner_id = stable_owner_id(actor)
+    if AgentOrchestrator(db, get_router()).get_task(task_id, owner_id=owner_id) is None:
+        raise HTTPException(status_code=404, detail="Agent task not found")
+    try:
+        status = decomposition_execution_status(db, task_id=task_id, owner_id=owner_id)
+    except PlanExecutionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return DecompositionPlanExecutionOut.model_validate(status)
 
 
 @router.post("/agent/tasks/{task_id}/execute", response_model=AgentTaskOut)

@@ -155,4 +155,16 @@ describe("ORBIT Desktop API Client", () => {
     expect(new Headers(jobInit.headers).get("Idempotency-Key")).toBe("orbit-plan-task-1-fingerprint");
     expect(JSON.parse(jobInit.body as string)).toEqual({ task_id: "task-1", approval_ids: [] });
   });
+
+  it("loads plan execution progress through the owner-scoped status route", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ orchestration_status: "running" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await orbitApi.getAgentPlanExecutionStatus("task/1");
+
+    expect(fetchMock.mock.calls[0][0]).toContain(
+      "/agent/tasks/task%2F1/decomposition/status"
+    );
+    expect((fetchMock.mock.calls[0] as [string, RequestInit])[1].method).toBeUndefined();
+  });
 });

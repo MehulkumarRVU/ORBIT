@@ -15,6 +15,7 @@ from app.agents.delegation import (
     _validate_persisted_batch,
 )
 from app.agents.registry import AgentRegistry
+from app.agents.plan_execution import record_plan_event, validate_plan_child_admission
 from app.core.config import get_settings
 from app.jobs.service import _event, utcnow
 from app.models.entities import (
@@ -136,6 +137,10 @@ def _validate_claim_lineage(
         )
     except DelegationAdmissionError as exc:
         raise DelegatedChildClaimError("Delegated child parent lineage is invalid.") from exc
+    try:
+        validate_plan_child_admission(db, request, edge, registry=registry)
+    except PermissionError as exc:
+        raise DelegatedChildClaimError("Approved plan child is stale or its dependencies are incomplete.") from exc
     return request, edge, target
 
 
@@ -234,6 +239,13 @@ def claim_delegated_child_job(
                     raise DelegatedChildClaimError("Expired child claim ownership changed concurrently.")
 
             _event(db, job, "delegated_child_claimed", f"Reserved claim generation {generation}; execution remains disabled.")
+            record_plan_event(
+                db,
+                request_id=request.id,
+                owner_id=owner_id,
+                event_type="subtask_claimed",
+                detail={"ordinal": edge.child_ordinal, "claim_generation": generation},
+            )
             db.commit()
             return DelegatedChildJobClaim(
                 job_id=job.id,
@@ -352,6 +364,13 @@ def authorize_delegated_child_execution(
                 _event(
                     db, job, "delegated_child_authorized",
                     f"Authorization recorded for claim generation {claim_generation}; execution remains disabled.",
+                )
+                record_plan_event(
+                    db,
+                    request_id=request.id,
+                    owner_id=owner_id,
+                    event_type="subtask_authorized",
+                    detail={"ordinal": edge.child_ordinal, "claim_generation": claim_generation},
                 )
 
             categories = json.loads(edge.effective_tool_categories_json)
@@ -498,6 +517,13 @@ def claim_authorized_child_for_worker(
                 context_access=edge.context_access,
             )
             _event(db, current, "delegated_child_execution_claimed", f"Claimed execution generation {generation}.")
+            record_plan_event(
+                db,
+                request_id=request.id,
+                owner_id=job.owner_id,
+                event_type="subtask_started",
+                detail={"ordinal": edge.child_ordinal, "worker_generation": generation},
+            )
             db.commit()
             return DelegatedChildWorkerClaim(
                 job_id=job.id,

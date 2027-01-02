@@ -17,6 +17,7 @@ import { orbitApi } from "../services/api";
 import type {
   AgentTask,
   ApprovalRequest,
+  DecompositionPlanExecution,
   MemoryItem,
   MemoryCategory,
   SystemStats,
@@ -323,6 +324,9 @@ export function AgentsView() {
   const [tools, setTools] = useState<ToolSpec[]>([]);
   const [history, setHistory] = useState<ToolExecution[]>([]);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
+  const [planExecutionStatuses, setPlanExecutionStatuses] = useState<
+    Record<string, DecompositionPlanExecution | null>
+  >({});
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [agentApprovalIds, setAgentApprovalIds] = useState<Record<string, string[]>>({});
   const [approvalNotice, setApprovalNotice] = useState("");
@@ -343,11 +347,51 @@ export function AgentsView() {
     setHistory(hist);
     setTasks(tk);
     setApprovals(approvalRequests);
+    const statuses: Record<string, DecompositionPlanExecution | null> = {};
+    await Promise.all(tk.filter((task) => task.decomposition_status === "approved").map(async (task) => {
+      try {
+        statuses[task.id] = await orbitApi.getAgentPlanExecutionStatus(task.id);
+      } catch {
+        statuses[task.id] = null;
+      }
+    }));
+    setPlanExecutionStatuses(statuses);
   }, []);
 
   useEffect(() => {
     loadAll().catch(() => {});
   }, [loadAll]);
+
+  const activePlanIds = tasks
+    .filter((task) => {
+      if (task.decomposition_status !== "approved") return false;
+      const status = planExecutionStatuses[task.id]?.orchestration_status;
+      return status
+        ? ["admitting", "queued", "running"].includes(status)
+        : ["planned", "running", "waiting_children"].includes(task.status);
+    })
+    .map((task) => task.id)
+    .join(",");
+
+  useEffect(() => {
+    if (!activePlanIds) return;
+    const taskIds = activePlanIds.split(",");
+    const refresh = async () => {
+      const statuses: Record<string, DecompositionPlanExecution | null> = {};
+      await Promise.all(taskIds.map(async (taskId) => {
+        try {
+          statuses[taskId] = await orbitApi.getAgentPlanExecutionStatus(taskId);
+        } catch {
+          statuses[taskId] = null;
+        }
+      }));
+      setPlanExecutionStatuses((current) => ({ ...current, ...statuses }));
+    };
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [activePlanIds]);
 
   const handlePlan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -518,6 +562,13 @@ export function AgentsView() {
             const decompositionTasks = parseDecompositionTasks(task.decomposition_json);
             const sensitiveSteps = steps.filter((step) => step.requires_approval && step.tool);
             const approvalIds = agentApprovalIds[task.id] ?? [];
+            const planExecution = planExecutionStatuses[task.id];
+            const planTaskStatuses = new Map(
+              (planExecution?.tasks ?? []).map((item) => [item.plan_task_id, item] as const)
+            );
+            const currentPlanTask = decompositionTasks.find(
+              (item) => item.id === planExecution?.current_subtask_id
+            );
             const allApprovalsApproved =
               sensitiveSteps.length > 0 &&
               approvalIds.length === sensitiveSteps.length &&
@@ -599,6 +650,16 @@ export function AgentsView() {
                             {" · "}{item.assigned_agent.privacy_ceiling}
                             {item.depends_on.length > 0 ? ` · depends on ${item.depends_on.join(", ")}` : ""}
                           </p>
+                          {task.decomposition_status === "approved" && (
+                            <p className="mt-1 text-[11px] font-mono text-cyan-200/80">
+                              STATUS: {planTaskStatuses.get(item.id)?.status ?? "pending"}
+                            </p>
+                          )}
+                          {planTaskStatuses.get(item.id)?.safe_failure_explanation && (
+                            <p className="mt-1 text-[11px] text-rose-200">
+                              {planTaskStatuses.get(item.id)?.safe_failure_explanation}
+                            </p>
+                          )}
                           <p className="mt-1 text-[11px] text-slate-400">Expected: {item.expected_output}</p>
                         </li>
                       ))}
@@ -645,6 +706,26 @@ export function AgentsView() {
                         </>
                       )}
                     </div>
+                    {task.decomposition_status === "approved" && (
+                      <div className="rounded-lg border border-cyan-400/15 bg-black/20 px-3 py-2 text-[11px] text-slate-300">
+                        <p>
+                          APPROVAL: {planExecution?.approval_status ?? "approved"}
+                          {" · ORCHESTRATION: "}
+                          {planExecution?.orchestration_status.toUpperCase() ?? "STATUS UNAVAILABLE"}
+                        </p>
+                        {currentPlanTask && (
+                          <p className="mt-1">
+                            CURRENT SUBTASK: {currentPlanTask.execution_order}. {currentPlanTask.description}
+                          </p>
+                        )}
+                        {planExecution?.safe_failure_explanation && (
+                          <p className="mt-1 text-rose-200">{planExecution.safe_failure_explanation}</p>
+                        )}
+                        {!planExecution && (
+                          <p className="mt-1 text-amber-200">Execution status is unavailable; refresh to retry.</p>
+                        )}
+                      </div>
+                    )}
                     <p className="text-[11px] text-slate-400">
                       {task.status === "waiting_children"
                         ? "Plan admitted. Child tasks execute sequentially under the existing authorization checks."

@@ -197,6 +197,34 @@ export interface DecompositionPlanApproval {
   admission_request_id: string | null;
 }
 
+export interface DecompositionPlanExecutionTask {
+  plan_task_id: string;
+  child_task_id: string | null;
+  execution_order: number;
+  assigned_agent_id: string;
+  registry_version: number;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled";
+  safe_failure_explanation: string | null;
+}
+
+export interface DecompositionPlanExecution {
+  root_task_id: string;
+  plan_fingerprint: string;
+  approval_status: "proposed" | "approved" | "rejected" | "expired" | "revoked";
+  orchestration_status:
+    | "not_started"
+    | "admitting"
+    | "queued"
+    | "running"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "blocked";
+  current_subtask_id: string | null;
+  safe_failure_explanation: string | null;
+  tasks: DecompositionPlanExecutionTask[];
+}
+
 export interface EmailDraft {
   id: string;
   to_address: string;

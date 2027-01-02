@@ -280,6 +280,29 @@ def _valid_child_lifecycle(
         ("failed", "failed", "failed"),
         ("cancelled", "cancelled", "cancelled"),
     }
+    cancelled_before_start = (
+        generation_pinned
+        and edge.status == "admitted"
+        and (task.status, execution.status, job.state) == ("cancelled", "cancelled", "cancelled")
+        and task.last_execution_id == execution.id
+        and task.execution_owner_id is None
+        and task.execution_token is None
+        and task.execution_generation == _ADMISSION_GENERATION_PINS["task_reservation"]
+        and task.execution_lease_expires_at is None
+        and execution.ownership_generation == _ADMISSION_GENERATION_PINS["execution"]
+        and execution.checkpoint_version == 0
+        and execution.started_at is None
+        and execution.completed_at is not None
+        and checkpoint is None
+        and job.ownership_generation == _ADMISSION_GENERATION_PINS["job"]
+        and job.attempt_count == 0
+        and job.started_at is None
+        and job.completed_at is not None
+        and job.worker_token is None
+        and job.lease_expires_at is None
+        and job.next_retry_at is None
+        and job.cancellation_requested_at is not None
+    )
     terminal = (
         generation_pinned
         and edge.status == "admitted"
@@ -319,7 +342,7 @@ def _valid_child_lifecycle(
             and checkpoint.task_steps_sha256 == _steps_digest(task.steps_json or "[]")
         )
     )
-    return admitted or running or waiting_children or terminal
+    return admitted or running or waiting_children or terminal or cancelled_before_start
 
 
 def _validate_persisted_batch(
@@ -896,6 +919,8 @@ def admit_children(
                 not isinstance(parent_steps, list)
                 or parent_step_id < 0
                 or parent_step_id >= len(parent_steps)
+                or not isinstance(parent_steps[parent_step_id], dict)
+                or type(parent_steps[parent_step_id].get("id")) is not int
                 or latest.next_step_index != parent_step_id
             ):
                 raise DelegationAdmissionError("Delegation step does not match the current parent checkpoint.")
@@ -1042,7 +1067,8 @@ def admit_children(
                 owner_id=parent.owner_id, job_id=parent_fence.job_id, task_id=parent.task_id,
                 execution_id=parent.id, version=next_version, ownership_generation=parent_fence.generation,
                 reservation_generation=parent_reservation.generation, phase="waiting_child",
-                next_step_index=latest.next_step_index, active_step_id=parent_step_id,
+                next_step_index=latest.next_step_index,
+                active_step_id=int(parent_steps[parent_step_id]["id"]),
                 task_steps_sha256=_steps_digest(parent_task.steps_json or "[]"),
                 delegation_request_id=request_id, created_at=now,
             ))

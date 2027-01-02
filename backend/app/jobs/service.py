@@ -263,6 +263,8 @@ class JobService:
 
     def cancel(self, job_id: str, owner_id: str) -> BackgroundJob:
         """Persist owner cancellation, terminalizing queued work or flagging running work."""
+        from app.agents.plan_execution import record_plan_child_outcome, record_plan_root_outcome
+
         if self.db.get_bind().dialect.name == "sqlite":
             if self.db.in_transaction():
                 self.db.commit()
@@ -357,7 +359,25 @@ class JobService:
                             child_execution.status = "cancelled"
                             child_execution.error_classification = "parent_cancelled"
                             child_execution.completed_at = now
+                        if child_job is not None:
+                            record_plan_child_outcome(
+                                self.db,
+                                request_id=edge.request_id,
+                                delegation_id=edge.id,
+                                task_id=edge.child_task_id,
+                                execution_id=edge.child_execution_id,
+                                owner_id=owner_id,
+                                status="cancelled",
+                                classification="owner_cancelled",
+                            )
                         edge.status = "cancelled"
+                    record_plan_root_outcome(
+                        self.db,
+                        job_id=job.id,
+                        owner_id=owner_id,
+                        status="cancelled",
+                        classification="owner_cancelled",
+                    )
             elif job.state == "cancelled" and job.job_type == "delegated_agent_task_execution":
                 # A queued child cancellation must terminalize its admitted task
                 # and execution in the same transaction as the job. This leaves
@@ -392,6 +412,16 @@ class JobService:
                         child_execution.status = "cancelled"
                         child_execution.error_classification = "owner_cancelled"
                         child_execution.completed_at = now
+                        record_plan_child_outcome(
+                            self.db,
+                            request_id=edge.request_id,
+                            delegation_id=edge.id,
+                            task_id=edge.child_task_id,
+                            execution_id=edge.child_execution_id,
+                            owner_id=owner_id,
+                            status="cancelled",
+                            classification="owner_cancelled",
+                        )
         elif job.state == "running":
             if job.cancellation_requested_at is None:
                 job.cancellation_requested_at = now

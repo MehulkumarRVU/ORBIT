@@ -67,6 +67,8 @@ def trigger_emergency_stop(
     reason: str = "Manual Emergency Stop triggered by owner.",
     triggered_by: str = "owner",
 ) -> tuple[SystemControlState, int, int, ToolExecution]:
+    from app.agents.plan_execution import record_plan_child_outcome, record_plan_root_outcome
+
     now = _utcnow()
     state = ensure_control_state(db)
     state.mode = "emergency_stopped"
@@ -155,6 +157,28 @@ def trigger_emergency_stop(
         .where(AgentDelegation.status == "admitted")
         .values(status="cancelled")
     )
+    for job in queued_jobs:
+        if job.job_type == "agent_task_execution":
+            record_plan_root_outcome(
+                db,
+                job_id=job.id,
+                owner_id=job.owner_id,
+                status="cancelled",
+                classification="emergency_stop",
+            )
+        elif job.job_type == "delegated_agent_task_execution":
+            edge = db.scalar(select(AgentDelegation).where(AgentDelegation.child_job_id == job.id))
+            if edge is not None:
+                record_plan_child_outcome(
+                    db,
+                    request_id=edge.request_id,
+                    delegation_id=edge.id,
+                    task_id=edge.child_task_id,
+                    execution_id=edge.child_execution_id,
+                    owner_id=job.owner_id,
+                    status="cancelled",
+                    classification="emergency_stop",
+                )
     db.execute(
         update(AgentParentResume)
         .where(AgentParentResume.state.in_(("queued", "running")))

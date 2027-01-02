@@ -17,6 +17,11 @@ from app.agents.delegation import (
 )
 from app.agents.registry import AgentRegistry, intersect_agent_permissions
 from app.agents.checkpoints import ExecutionCursor, _assert_live_claim
+from app.agents.plan_execution import (
+    PlanExecutionError,
+    record_plan_root_outcome,
+    validate_plan_request,
+)
 from app.jobs.service import _event, count_pending_jobs, utcnow
 from app.models.entities import (
     AgentDelegation,
@@ -670,9 +675,11 @@ def reconcile_parent_resumptions(
                     db.rollback()
                     continue
                 integrity_error = False
+                integrity_classification = "child_result_integrity_failed"
                 yield_checkpoint = None
                 try:
                     _validate_persisted_batch(db, request, registry=registry)
+                    validate_plan_request(db, request, registry=registry)
                     yield_checkpoint = db.scalar(select(AgentExecutionCheckpoint).where(
                         AgentExecutionCheckpoint.owner_id == request.owner_id,
                         AgentExecutionCheckpoint.execution_id == parent.id,
@@ -696,6 +703,10 @@ def reconcile_parent_resumptions(
                             "execution_id": edge.child_execution_id,
                             "job_state": child_jobs[edge.child_ordinal].state,
                         } for edge in edges]
+                except PlanExecutionError as exc:
+                    integrity_error = True
+                    integrity_classification = exc.classification
+                    manifest = [{"integrity": "rejected", "request_id": request.id}]
                 except DelegationAdmissionError:
                     integrity_error = True
                     manifest = [{"integrity": "rejected", "request_id": request.id}]
@@ -725,7 +736,7 @@ def reconcile_parent_resumptions(
                     updated_at=now,
                     completed_at=None if all_succeeded else now,
                     error_classification="" if all_succeeded else (
-                        "child_result_integrity_failed" if integrity_error else (
+                        integrity_classification if integrity_error else (
                             "delegated_child_cancelled" if cancelled else "delegated_child_failed"
                         )
                     ),
@@ -829,6 +840,13 @@ def reconcile_parent_resumptions(
                         db.rollback()
                         continue
                     _event(db, job, "parent_resume_rejected", resume.error_classification)
+                    record_plan_root_outcome(
+                        db,
+                        job_id=job.id,
+                        owner_id=request.owner_id,
+                        status=terminal_state,
+                        classification=resume.error_classification,
+                    )
                 db.commit()
                 changed_count += 1
             except Exception:
