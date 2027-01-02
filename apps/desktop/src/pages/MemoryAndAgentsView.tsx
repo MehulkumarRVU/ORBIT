@@ -16,8 +16,10 @@ import {
 import { orbitApi } from "../services/api";
 import type {
   AgentTask,
+  AgentMemoryContext,
   ApprovalRequest,
   DecompositionPlanExecution,
+  MemoryScope,
   MemoryItem,
   MemoryCategory,
   SystemStats,
@@ -132,14 +134,25 @@ export function MemoryView() {
   const [filterType, setFilterType] = useState("");
   const [content, setContent] = useState("");
   const [memoryType, setMemoryType] = useState<MemoryCategory>("fact");
+  const [memoryScope, setMemoryScope] = useState<MemoryScope>("user");
+  const [selectedAgentId, setSelectedAgentId] = useState("");
+  const [sourceTaskId, setSourceTaskId] = useState("");
+  const [agentDefinitions, setAgentDefinitions] = useState<{ agent_id: string; display_name: string }[]>([]);
+  const [sourceTasks, setSourceTasks] = useState<AgentTask[]>([]);
   const [tags, setTags] = useState("");
   const [importance, setImportance] = useState(4);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editContent, setEditContent] = useState("");
 
   const load = useCallback(async () => {
-    const data = await orbitApi.listMemories(query, filterType);
+    const [data, definitions, tasks] = await Promise.all([
+      orbitApi.listMemories(query, filterType),
+      orbitApi.listAgents(),
+      orbitApi.listAgentTasks(),
+    ]);
     setItems(data);
+    setAgentDefinitions(definitions);
+    setSourceTasks(tasks);
   }, [query, filterType]);
 
   useEffect(() => {
@@ -151,6 +164,9 @@ export function MemoryView() {
     if (!content.trim()) return;
     await orbitApi.createMemory({
       memory_type: memoryType,
+      memory_scope: memoryScope,
+      agent_id: memoryScope === "agent" ? selectedAgentId || null : null,
+      source_task_id: memoryScope === "task" ? sourceTaskId || null : null,
       content,
       tags,
       importance,
@@ -198,6 +214,45 @@ export function MemoryView() {
             <option value="rule">Rule</option>
             <option value="note">Note</option>
           </select>
+          <select
+            value={memoryScope}
+            onChange={(e) => setMemoryScope(e.target.value as MemoryScope)}
+            className="md:col-span-2 hud-card rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none"
+            aria-label="Memory scope"
+          >
+            <option value="user">User context</option>
+            <option value="project">Project context</option>
+            <option value="task">Task history</option>
+            <option value="agent">Agent-specific</option>
+          </select>
+          {memoryScope === "agent" && (
+            <select
+              value={selectedAgentId}
+              onChange={(e) => setSelectedAgentId(e.target.value)}
+              className="md:col-span-2 hud-card rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none"
+              aria-label="Memory agent"
+              required
+            >
+              <option value="">Select agent</option>
+              {agentDefinitions.map((agent) => (
+                <option key={agent.agent_id} value={agent.agent_id}>{agent.display_name}</option>
+              ))}
+            </select>
+          )}
+          {memoryScope === "task" && (
+            <select
+              value={sourceTaskId}
+              onChange={(e) => setSourceTaskId(e.target.value)}
+              className="md:col-span-2 hud-card rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none"
+              aria-label="Source task"
+              required
+            >
+              <option value="">Select source task</option>
+              {sourceTasks.map((task) => (
+                <option key={task.id} value={task.id}>{task.objective.slice(0, 60)}</option>
+              ))}
+            </select>
+          )}
           <input
             value={content}
             onChange={(e) => setContent(e.target.value)}
@@ -262,18 +317,27 @@ export function MemoryView() {
             <div>
               <div className="flex items-center justify-between gap-2 mb-2">
                 <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/25">
-                  {item.memory_type}
+                  {item.memory_type} · {item.memory_scope}
                 </span>
                 <div className="flex items-center gap-2">
                   <span className="flex items-center gap-0.5 text-[11px] text-amber-300">
                     <Star className="w-3 h-3 fill-amber-300" /> {item.importance}
                   </span>
                   <button
+                    onClick={() => orbitApi.revokeMemory(item.id).then(load)}
+                    disabled={Boolean(item.revoked_at)}
+                    className="text-slate-500 hover:text-amber-300 transition disabled:opacity-40"
+                    title="Revoke memory from future retrieval"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    disabled={Boolean(item.revoked_at)}
                     onClick={() => {
                       setEditingId(item.id);
                       setEditContent(item.content);
                     }}
-                    className="text-slate-500 hover:text-cyan-300 transition"
+                    className="text-slate-500 hover:text-cyan-300 transition disabled:opacity-40"
                     title="Correct memory"
                   >
                     <Pencil className="w-3.5 h-3.5" />
@@ -302,7 +366,14 @@ export function MemoryView() {
               ) : (
                 <p className="text-sm text-slate-100 leading-relaxed">{item.content}</p>
               )}
-              <p className="mt-2 text-[10px] text-slate-500">Updated {new Date(item.updated_at).toLocaleString()}{item.source_message_id ? " · learned from an explicit chat request" : " · saved by owner"}</p>
+              <p className="mt-2 text-[10px] text-slate-500">
+                Updated {new Date(item.updated_at).toLocaleString()}
+                {item.source_message_id ? " · explicit chat request" : " · saved by owner"}
+                {item.agent_id ? ` · agent ${item.agent_id}` : ""}
+                {item.source_task_id ? ` · task ${item.source_task_id}` : ""}
+                {item.expires_at ? ` · expires ${new Date(item.expires_at).toLocaleDateString()}` : ""}
+                {item.revoked_at ? " · revoked" : ""}
+              </p>
             </div>
             {item.tags && (
               <p className="text-[11px] font-mono text-slate-400">#{item.tags.replaceAll(",", " #")}</p>
@@ -324,6 +395,7 @@ export function AgentsView() {
   const [tools, setTools] = useState<ToolSpec[]>([]);
   const [history, setHistory] = useState<ToolExecution[]>([]);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
+  const [memoryContexts, setMemoryContexts] = useState<Record<string, AgentMemoryContext[]>>({});
   const [planExecutionStatuses, setPlanExecutionStatuses] = useState<
     Record<string, DecompositionPlanExecution | null>
   >({});
@@ -347,6 +419,17 @@ export function AgentsView() {
     setHistory(hist);
     setTasks(tk);
     setApprovals(approvalRequests);
+    const contexts: Record<string, AgentMemoryContext[]> = {};
+    await Promise.all(tk.filter((task) => (
+      typeof task.memory_context_json === "string" && task.memory_context_json !== "[]"
+    )).map(async (task) => {
+      try {
+        contexts[task.id] = await orbitApi.getAgentTaskMemoryContext(task.id);
+      } catch {
+        contexts[task.id] = [];
+      }
+    }));
+    setMemoryContexts(contexts);
     const statuses: Record<string, DecompositionPlanExecution | null> = {};
     await Promise.all(tk.filter((task) => task.decomposition_status === "approved").map(async (task) => {
       try {
@@ -535,7 +618,7 @@ export function AgentsView() {
           <div>
             <h2 className="text-base font-semibold text-slate-100">Autonomous Agent Planner</h2>
             <p className="text-xs text-slate-400">
-              Break multi-step goals into verifiable tool plans with explicit approval gates.
+              Use relevant authorized memory as context, then create bounded plans with explicit approval gates.
             </p>
           </div>
         </div>
@@ -560,6 +643,7 @@ export function AgentsView() {
           {tasks.map((task) => {
             const steps = parseAgentSteps(task.steps_json);
             const decompositionTasks = parseDecompositionTasks(task.decomposition_json);
+            const taskMemoryContexts = memoryContexts[task.id] ?? [];
             const sensitiveSteps = steps.filter((step) => step.requires_approval && step.tool);
             const approvalIds = agentApprovalIds[task.id] ?? [];
             const planExecution = planExecutionStatuses[task.id];
@@ -753,6 +837,37 @@ export function AgentsView() {
                       ))}
                     </div>
                   </>
+                )}
+                {taskMemoryContexts.length > 0 && (
+                  <details className="rounded-lg border border-violet-400/20 bg-violet-500/5 px-3 py-2">
+                    <summary className="cursor-pointer text-[11px] font-mono text-violet-200">
+                      RETRIEVED MEMORY ({taskMemoryContexts.length})
+                    </summary>
+                    <div className="mt-2 space-y-2">
+                      {taskMemoryContexts.map((context) => (
+                        <article key={context.memory_id} className="rounded-md bg-black/20 px-2.5 py-2">
+                          <p className="text-[10px] font-mono uppercase text-slate-400">
+                            {context.memory_type} · {context.memory_scope}
+                            {" · "}{context.used ? "provided to planner" : "not used"}
+                            {" · "}{context.available ? "currently available" : "no longer available"}
+                          </p>
+                          {context.available && context.content_preview && (
+                            <p className="mt-1 text-xs text-slate-200">{context.content_preview}</p>
+                          )}
+                          <p className="mt-1 text-[10px] text-slate-400">{context.relevance_explanation}</p>
+                          {(context.source_task_id || context.source_conversation_id || context.source_message_id) && (
+                            <p className="mt-1 text-[10px] text-slate-500">
+                              Provenance: {[
+                                context.source_task_id ? `task ${context.source_task_id}` : "",
+                                context.source_conversation_id ? `conversation ${context.source_conversation_id}` : "",
+                                context.source_message_id ? `message ${context.source_message_id}` : "",
+                              ].filter(Boolean).join(" · ")}
+                            </p>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                  </details>
                 )}
               </div>
             );

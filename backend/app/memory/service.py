@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import log
 
-from sqlalchemy import desc, or_, select
+from sqlalchemy import and_, desc, or_, select
 from sqlalchemy.orm import Session
 
+from app.agents.registry import AgentRegistry, get_agent_registry
 from app.core.text import normalize_unicode_text
-from app.models.entities import Conversation, Memory
+from app.models.entities import AgentTask, Conversation, Memory
 from app.schemas.schemas import MemoryCreate, MemoryUpdate
 from app.security.authority import SecurityAuthority
 from app.security.zones import contains_sensitive_credential
@@ -20,6 +23,11 @@ _EXPLICIT_MEMORY = re.compile(
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_MEMORY_SCOPES = frozenset({"user", "project", "task", "agent"})
+_MAX_AGENT_CONTEXT_ITEMS = 5
+_MAX_AGENT_CONTEXT_CHARS = 5000
+_MAX_AGENT_MEMORY_PREVIEW_CHARS = 320
+_MAX_AGENT_CONTEXT_ITEM_CHARS = 1600
 _STOP_WORDS = frozenset(
     {
         "about", "after", "again", "also", "and", "are", "because", "been", "before", "being",
@@ -40,6 +48,14 @@ class MemoryWriteResult:
     changed: bool
 
 
+@dataclass(frozen=True, slots=True)
+class RetrievedMemory:
+    memory: Memory
+    relevance_score: float
+    relevance_explanation: str
+    context_text: str
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -56,6 +72,25 @@ def _canonical_content(value: str) -> str:
     return " ".join(_TOKEN_RE.findall(normalize_unicode_text(value).casefold()))
 
 
+def _semantic_memory_key(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return value.rsplit(":", 1)[-1] if value.startswith("ctx:") else value
+
+
+def _scoped_memory_key(value: str | None, memory_scope: str, agent_id: str | None) -> str | None:
+    semantic_key = _semantic_memory_key(value)
+    if semantic_key is None or memory_scope == "user":
+        return semantic_key
+    namespace = f"{memory_scope}:{agent_id or ''}"
+    namespace_hash = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:12]
+    return f"ctx:{memory_scope}:{namespace_hash}:{semantic_key}"[:120]
+
+
+def _coerce_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
 def _merge_tags(existing: str, incoming: str) -> str:
     merged: list[str] = []
     seen: set[str] = set()
@@ -66,6 +101,85 @@ def _merge_tags(existing: str, incoming: str) -> str:
             merged.append(normalized)
             seen.add(key)
     return ", ".join(merged)[:300]
+
+
+def _rank_candidates(
+    query: str,
+    specialization: str,
+    candidates: list[Memory],
+    *,
+    limit: int,
+    max_chars: int,
+) -> list[RetrievedMemory]:
+    task_terms = _tokens(query)
+    if not task_terms or limit <= 0 or max_chars <= 0:
+        return []
+    specialization_terms = _tokens(specialization)
+    document_tokens = {
+        item.id: _tokens(
+            f"{item.content} {item.tags} {item.memory_type} {item.memory_scope} {item.agent_id or ''}"
+        )
+        for item in candidates
+    }
+    document_frequency = {
+        term: sum(term in terms for terms in document_tokens.values())
+        for term in task_terms
+    }
+    normalized_query = _canonical_content(query)
+    now = _utcnow()
+    scored: list[tuple[float, int, datetime, set[str], int, Memory]] = []
+    for item in candidates:
+        terms = document_tokens[item.id]
+        matched_task_terms = task_terms & terms
+        if not matched_task_terms:
+            continue
+        matched_specialization_terms = specialization_terms & terms
+        lexical_score = sum(
+            log(1 + (len(candidates) - document_frequency[term] + 0.5) / (document_frequency[term] + 0.5))
+            for term in matched_task_terms
+        )
+        if normalized_query and normalized_query in _canonical_content(item.content):
+            lexical_score += 2.0
+        try:
+            age_days = max(0.0, (now - _coerce_utc(item.updated_at)).total_seconds() / 86400)
+        except (AttributeError, TypeError):
+            age_days = 36500.0
+        recency_bonus = 0.4 / (1 + age_days / 45)
+        score = (
+            lexical_score
+            + len(matched_specialization_terms) * 0.2
+            + min(item.importance, 5) * 0.08
+            + recency_bonus
+        )
+        scored.append((
+            score,
+            len(matched_task_terms),
+            _coerce_utc(item.updated_at),
+            matched_task_terms,
+            len(matched_specialization_terms),
+            item,
+        ))
+
+    scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+    results: list[RetrievedMemory] = []
+    remaining_chars = max_chars
+    for score, _match_count, _updated_at, matched, specialization_matches, item in scored:
+        if remaining_chars <= 0 or len(results) >= limit:
+            break
+        context_text = item.content[:min(remaining_chars, _MAX_AGENT_CONTEXT_ITEM_CHARS)]
+        if not context_text:
+            continue
+        remaining_chars -= len(context_text)
+        explanation = f"Matched {len(matched)} task terms"
+        if specialization_matches:
+            explanation += f" and {specialization_matches} agent-specialization terms"
+        results.append(RetrievedMemory(
+            memory=item,
+            relevance_score=round(score, 4),
+            relevance_explanation=explanation + "; ranked by relevance, importance, and recency.",
+            context_text=context_text,
+        ))
+    return results
 
 
 def _classify_explicit_memory(content: str) -> str:
@@ -136,9 +250,25 @@ class MemoryService:
         return self.db.scalar(select(Memory).where(Memory.id == memory_id, Memory.owner_id == self.owner_id))
 
     @staticmethod
-    def _assert_safe_content(content: str) -> None:
-        if contains_sensitive_credential({"content": content}):
+    def _assert_safe_content(content: str, tags: str = "") -> None:
+        if contains_sensitive_credential({"content": content, "tags": tags}):
             raise PermissionError("Credential material cannot be stored in persistent memory.")
+
+    def _validate_scope(
+        self,
+        memory_scope: str,
+        agent_id: str | None,
+        registry: AgentRegistry,
+    ) -> None:
+        if memory_scope not in _MEMORY_SCOPES:
+            raise PermissionError("Memory scope is unsupported.")
+        if (memory_scope == "agent") != (agent_id is not None):
+            raise PermissionError("Agent-scoped memory requires exactly one registered agent ID.")
+        if agent_id is not None:
+            try:
+                registry.resolve(agent_id)
+            except (LookupError, PermissionError) as exc:
+                raise PermissionError("Memory agent scope is not registered and enabled.") from exc
 
     def upsert_memory(
         self,
@@ -147,33 +277,64 @@ class MemoryService:
         memory_key: str | None = None,
         source_conversation_id: str | None = None,
         source_message_id: str | None = None,
+        registry: AgentRegistry | None = None,
     ) -> MemoryWriteResult:
         content = normalize_unicode_text(payload.content.strip())
         tags = normalize_unicode_text(payload.tags.strip())
-        self._assert_safe_content(content)
-        if source_conversation_id:
-            source_owner = self.db.scalar(select(Conversation.owner_id).where(
-                Conversation.id == source_conversation_id
+        self._assert_safe_content(content, tags)
+        active_registry = registry or get_agent_registry()
+        self._validate_scope(payload.memory_scope, payload.agent_id, active_registry)
+        if payload.source_task_id:
+            source_task = self.db.scalar(select(AgentTask).where(
+                AgentTask.id == payload.source_task_id,
+                AgentTask.owner_id == self.owner_id,
             ))
-            if source_owner is not None and source_owner != self.owner_id:
-                raise PermissionError("Memory provenance conversation is not owned by this owner.")
+            if source_task is None:
+                raise PermissionError("Memory provenance task is not owned by this owner.")
+            if source_task.privacy_ceiling == "local_only" and not payload.is_private:
+                raise PermissionError("Local-only task provenance requires private memory.")
+        if source_conversation_id:
+            source_conversation = self.db.scalar(select(Conversation).where(
+                Conversation.id == source_conversation_id,
+                Conversation.owner_id == self.owner_id,
+            ))
+            if source_conversation is not None and source_conversation.is_private and not payload.is_private:
+                raise PermissionError("Private conversation provenance requires private memory.")
+        now = _utcnow()
+        expires_at = payload.expires_at
+        if expires_at is None and payload.memory_scope in {"task", "agent"}:
+            expires_at = now + timedelta(days=90 if payload.memory_scope == "task" else 30)
+        if expires_at is not None:
+            expires_at = _coerce_utc(expires_at)
+            if expires_at <= now:
+                raise PermissionError("Memory expiration must be in the future.")
+        stored_memory_key = _scoped_memory_key(memory_key, payload.memory_scope, payload.agent_id)
         decision = self.security.authorize(
             "memory_write",
             resource_summary="memory:new",
-            payload={"content": content},
+            payload={
+                "memory_type": payload.memory_type,
+                "memory_scope": payload.memory_scope,
+                "agent_id": payload.agent_id,
+                "source_task_id": payload.source_task_id,
+                "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            },
             allow_daily_policy=False,
         )
         if not decision.allowed:
             raise PermissionError(decision.reason)
 
         existing: Memory | None = None
-        if memory_key:
+        if stored_memory_key:
             existing = self.db.scalar(
                 select(Memory).where(
                     Memory.owner_id == self.owner_id,
                     Memory.memory_type == payload.memory_type,
-                    Memory.memory_key == memory_key,
+                    Memory.memory_scope == payload.memory_scope,
+                    Memory.agent_id == payload.agent_id,
+                    Memory.memory_key == stored_memory_key,
                     Memory.is_private.is_(payload.is_private),
+                    Memory.revoked_at.is_(None),
                 )
             )
         else:
@@ -181,8 +342,11 @@ class MemoryService:
                 select(Memory).where(
                     Memory.owner_id == self.owner_id,
                     Memory.memory_type == payload.memory_type,
+                    Memory.memory_scope == payload.memory_scope,
+                    Memory.agent_id == payload.agent_id,
                     Memory.is_private.is_(payload.is_private),
                     Memory.memory_key.is_(None),
+                    Memory.revoked_at.is_(None),
                 )
             ).all()
             canonical = _canonical_content(content)
@@ -195,7 +359,11 @@ class MemoryService:
                 existing.content = content
             existing.tags = _merge_tags(existing.tags, tags)
             existing.importance = max(existing.importance, payload.importance)
-            existing.memory_key = memory_key or existing.memory_key
+            existing.memory_key = stored_memory_key or existing.memory_key
+            existing.memory_scope = payload.memory_scope
+            existing.agent_id = payload.agent_id
+            existing.source_task_id = payload.source_task_id or existing.source_task_id
+            existing.expires_at = expires_at
             if source_conversation_id:
                 existing.source_conversation_id = source_conversation_id
             if source_message_id:
@@ -212,9 +380,13 @@ class MemoryService:
             tags=tags,
             importance=payload.importance,
             is_private=payload.is_private,
-            memory_key=memory_key,
+            memory_scope=payload.memory_scope,
+            agent_id=payload.agent_id,
+            memory_key=stored_memory_key,
             source_conversation_id=source_conversation_id,
             source_message_id=source_message_id,
+            source_task_id=payload.source_task_id,
+            expires_at=expires_at,
         )
         self.db.add(item)
         self.db.commit()
@@ -240,7 +412,13 @@ class MemoryService:
         if extracted is None:
             return None
         memory_type, content, memory_key = extracted
-        payload = MemoryCreate(memory_type=memory_type, content=content, importance=4, is_private=True)
+        payload = MemoryCreate(
+            memory_type=memory_type,
+            memory_scope="project" if memory_type == "project" else "user",
+            content=content,
+            importance=4,
+            is_private=True,
+        )
         return self.upsert_memory(
             payload,
             memory_key=memory_key,
@@ -252,23 +430,122 @@ class MemoryService:
         item = self.get_memory(memory_id)
         if not item:
             return None
+        if item.revoked_at is not None:
+            raise PermissionError("Revoked memories cannot be edited.")
         updates = payload.model_dump(exclude_unset=True)
+        if any(
+            field in updates and updates[field] is None
+            for field in ("memory_type", "memory_scope", "content", "tags", "importance", "is_private")
+        ):
+            raise PermissionError("Memory updates cannot clear required fields.")
         for field in ("content", "tags"):
             if isinstance(updates.get(field), str):
                 updates[field] = normalize_unicode_text(updates[field].strip())
-        if isinstance(updates.get("content"), str):
-            self._assert_safe_content(updates["content"])
+        content = updates.get("content", item.content)
+        tags = updates.get("tags", item.tags)
+        self._assert_safe_content(content, tags)
+
+        memory_scope = updates.get("memory_scope", item.memory_scope)
+        agent_id = updates.get("agent_id", item.agent_id)
+        self._validate_scope(memory_scope, agent_id, get_agent_registry())
+        source_task_id = updates.get("source_task_id", item.source_task_id)
+        if memory_scope == "task" and source_task_id is None:
+            raise PermissionError("Task-history memories require their source task ID.")
+        is_private = updates.get("is_private", item.is_private)
+        for provenance_task_id in {item.source_task_id, source_task_id} - {None}:
+            source_task = self.db.scalar(select(AgentTask).where(
+                AgentTask.id == provenance_task_id,
+                AgentTask.owner_id == self.owner_id,
+            ))
+            if source_task is None:
+                raise PermissionError("Memory provenance task is not owned by this owner.")
+            if source_task.privacy_ceiling == "local_only" and not is_private:
+                raise PermissionError("Local-only task provenance requires private memory.")
+        if item.source_conversation_id:
+            source_conversation = self.db.scalar(select(Conversation).where(
+                Conversation.id == item.source_conversation_id,
+                Conversation.owner_id == self.owner_id,
+            ))
+            if source_conversation is not None and source_conversation.is_private and not is_private:
+                raise PermissionError("Private conversation provenance requires private memory.")
+        expiration_supplied = "expires_at" in updates
+        expires_at = updates.get("expires_at", item.expires_at)
+        if memory_scope == "user" and memory_scope != item.memory_scope and not expiration_supplied:
+            expires_at = None
+        if memory_scope in {"task", "agent"} and expires_at is None and (
+            expiration_supplied or memory_scope != item.memory_scope
+        ):
+            expires_at = _utcnow() + timedelta(days=90 if memory_scope == "task" else 30)
+        if expires_at is not None:
+            expires_at = _coerce_utc(expires_at)
+            if expires_at <= _utcnow():
+                raise PermissionError("Memory expiration must be in the future.")
+
+        semantic_key = _semantic_memory_key(item.memory_key)
+        stored_memory_key = _scoped_memory_key(semantic_key, memory_scope, agent_id)
+        target_type = updates.get("memory_type", item.memory_type)
+        if stored_memory_key is not None:
+            conflict = self.db.scalar(select(Memory.id).where(
+                Memory.owner_id == self.owner_id,
+                Memory.memory_type == target_type,
+                Memory.memory_key == stored_memory_key,
+                Memory.is_private.is_(updates.get("is_private", item.is_private)),
+                Memory.id != item.id,
+            ))
+            if conflict is not None:
+                raise PermissionError("A memory with this correction key already exists in the same scope.")
+        audit_payload: dict[str, object] = {
+            "updated_fields": sorted(updates),
+            "memory_type": target_type,
+            "memory_scope": memory_scope,
+            "agent_id": agent_id,
+            "source_task_id": source_task_id,
+            "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "tags_sha256": hashlib.sha256(tags.encode("utf-8")).hexdigest(),
+        }
         decision = self.security.authorize(
             "memory_write",
             resource_summary=f"memory:{memory_id}",
-            payload=updates,
+            payload=audit_payload,
             allow_daily_policy=False,
         )
         if not decision.allowed:
             raise PermissionError(decision.reason)
         for field, value in updates.items():
+            if field in {"content", "tags", "memory_type", "memory_scope", "agent_id", "source_task_id", "expires_at"}:
+                continue
             setattr(item, field, value)
+        item.content = content
+        item.tags = tags
+        item.memory_scope = memory_scope
+        item.agent_id = agent_id
+        item.source_task_id = source_task_id
+        item.memory_key = stored_memory_key
+        item.expires_at = expires_at
+        if "memory_type" in updates:
+            item.memory_type = updates["memory_type"]
         item.updated_at = _utcnow()
+        self.db.commit()
+        self.db.refresh(item)
+        return item
+
+    def revoke_memory(self, memory_id: str) -> Memory | None:
+        item = self.get_memory(memory_id)
+        if item is None:
+            return None
+        if item.revoked_at is not None:
+            return item
+        decision = self.security.authorize(
+            "memory_write",
+            resource_summary=f"memory_revoke:{memory_id}",
+            payload={"memory_id": memory_id, "memory_scope": item.memory_scope},
+            allow_daily_policy=False,
+        )
+        if not decision.allowed:
+            raise PermissionError(decision.reason)
+        item.revoked_at = _utcnow()
+        item.memory_key = None
+        item.updated_at = item.revoked_at
         self.db.commit()
         self.db.refresh(item)
         return item
@@ -290,42 +567,199 @@ class MemoryService:
         limit: int = 5,
         include_private: bool = False,
     ) -> list[Memory]:
-        query_terms = _tokens(text)
-        if not query_terms or limit <= 0:
+        if not _tokens(text) or limit <= 0:
             return []
         now = _utcnow()
         stmt = select(Memory).where(
             Memory.owner_id == self.owner_id,
+            Memory.memory_scope.in_(("user", "project", "task")),
+            Memory.revoked_at.is_(None),
             or_(Memory.expires_at.is_(None), Memory.expires_at > now),
         )
         if not include_private:
             stmt = stmt.where(Memory.is_private.is_(False))
-        candidates = list(self.db.scalars(stmt).all())
-        if not candidates:
-            return []
-
-        document_tokens = {
-            item.id: _tokens(f"{item.content} {item.tags} {item.memory_type}")
-            for item in candidates
-        }
-        document_frequency = {
-            term: sum(term in tokens for tokens in document_tokens.values())
-            for term in query_terms
-        }
-        scored: list[tuple[float, int, datetime, Memory]] = []
-        normalized_query = _canonical_content(text)
-        for item in candidates:
-            terms = document_tokens[item.id]
-            matched = query_terms & terms
-            if not matched:
-                continue
-            lexical_score = sum(
-                log(1 + (len(candidates) - document_frequency[term] + 0.5) / (document_frequency[term] + 0.5))
-                for term in matched
+        candidates = [
+            item for item in self.db.scalars(stmt).all()
+            if not contains_sensitive_credential({"content": item.content, "tags": item.tags})
+        ]
+        return [
+            item.memory
+            for item in _rank_candidates(
+                text, "", candidates, limit=limit, max_chars=max(limit, 0) * 4000,
             )
-            if normalized_query and normalized_query in _canonical_content(item.content):
-                lexical_score += 2.0
-            score = lexical_score + min(item.importance, 5) * 0.08
-            scored.append((score, len(matched), item.updated_at, item))
-        scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
-        return [entry[3] for entry in scored[:limit]]
+        ]
+
+    def retrieve_agent_context(
+        self,
+        text: str,
+        *,
+        agent_id: str,
+        specialization: str,
+        privacy_ceiling: str,
+        memory_access: str,
+        limit: int = _MAX_AGENT_CONTEXT_ITEMS,
+    ) -> list[RetrievedMemory]:
+        if memory_access != "owner_memory":
+            return []
+        if privacy_ceiling not in {"local_only", "cloud_allowed"}:
+            raise PermissionError("Agent memory retrieval requires a valid privacy ceiling.")
+        if not agent_id or not _tokens(text):
+            return []
+        now = _utcnow()
+        stmt = select(Memory).where(
+            Memory.owner_id == self.owner_id,
+            Memory.memory_scope.in_(("user", "project", "task", "agent")),
+            Memory.revoked_at.is_(None),
+            or_(Memory.expires_at.is_(None), Memory.expires_at > now),
+            or_(
+                and_(Memory.memory_scope == "agent", Memory.agent_id == agent_id),
+                and_(Memory.memory_scope != "agent", Memory.agent_id.is_(None)),
+            ),
+        )
+        if privacy_ceiling != "local_only":
+            stmt = stmt.where(Memory.is_private.is_(False))
+        candidates = [
+            item for item in self.db.scalars(stmt).all()
+            if not contains_sensitive_credential({"content": item.content, "tags": item.tags})
+        ]
+        return _rank_candidates(
+            text,
+            specialization,
+            candidates,
+            limit=min(max(limit, 0), _MAX_AGENT_CONTEXT_ITEMS),
+            max_chars=_MAX_AGENT_CONTEXT_CHARS,
+        )
+
+    @staticmethod
+    def context_manifest(memories: list[RetrievedMemory]) -> str:
+        manifest = [
+            {
+                "memory_id": item.memory.id,
+                "memory_type": item.memory.memory_type,
+                "memory_scope": item.memory.memory_scope,
+                "agent_id": item.memory.agent_id,
+                "source_task_id": item.memory.source_task_id,
+                "source_conversation_id": item.memory.source_conversation_id,
+                "source_message_id": item.memory.source_message_id,
+                "is_private": item.memory.is_private,
+                "updated_at": _coerce_utc(item.memory.updated_at).isoformat(),
+                "content_sha256": hashlib.sha256(item.memory.content.encode("utf-8")).hexdigest(),
+                "relevance_score": item.relevance_score,
+                "relevance_explanation": item.relevance_explanation,
+                "used": True,
+            }
+            for item in memories
+        ]
+        return json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def _parse_context_manifest(context_json: str) -> list[dict[str, object]]:
+        if len(context_json) > 16000:
+            raise PermissionError("Persisted agent memory context exceeds its size limit.")
+        try:
+            parsed = json.loads(context_json or "[]")
+        except (TypeError, ValueError) as exc:
+            raise PermissionError("Persisted agent memory context is malformed.") from exc
+        if not isinstance(parsed, list) or len(parsed) > _MAX_AGENT_CONTEXT_ITEMS:
+            raise PermissionError("Persisted agent memory context has an invalid shape.")
+        if any(not isinstance(item, dict) for item in parsed):
+            raise PermissionError("Persisted agent memory context contains an invalid entry.")
+        return parsed
+
+    def assert_context_current(
+        self,
+        context_json: str,
+        *,
+        agent_id: str,
+        privacy_ceiling: str,
+        memory_access: str,
+    ) -> None:
+        manifest = self._parse_context_manifest(context_json)
+        if not manifest:
+            return
+        if memory_access != "owner_memory" or privacy_ceiling not in {"local_only", "cloud_allowed"}:
+            raise PermissionError("Agent memory authorization or privacy ceiling changed.")
+        now = _utcnow()
+        for entry in manifest:
+            memory_id = entry.get("memory_id")
+            if not isinstance(memory_id, str):
+                raise PermissionError("Persisted agent memory identity is malformed.")
+            memory = self.db.scalar(select(Memory).where(
+                Memory.id == memory_id,
+                Memory.owner_id == self.owner_id,
+                Memory.revoked_at.is_(None),
+                or_(Memory.expires_at.is_(None), Memory.expires_at > now),
+            ))
+            if (
+                memory is None
+                or memory.memory_scope != entry.get("memory_scope")
+                or memory.memory_scope not in _MEMORY_SCOPES
+                or memory.memory_type != entry.get("memory_type")
+                or memory.agent_id != entry.get("agent_id")
+                or memory.source_task_id != entry.get("source_task_id")
+                or memory.source_conversation_id != entry.get("source_conversation_id")
+                or memory.source_message_id != entry.get("source_message_id")
+                or _coerce_utc(memory.updated_at).isoformat() != entry.get("updated_at")
+                or (memory.memory_scope == "agent" and memory.agent_id != agent_id)
+                or (memory.is_private and privacy_ceiling != "local_only")
+                or memory.is_private != entry.get("is_private")
+                or hashlib.sha256(memory.content.encode("utf-8")).hexdigest() != entry.get("content_sha256")
+                or contains_sensitive_credential({"content": memory.content, "tags": memory.tags})
+            ):
+                raise PermissionError("Retrieved memory changed or is no longer authorized; re-plan the task.")
+
+    def context_for_display(
+        self,
+        context_json: str,
+        *,
+        agent_id: str,
+        privacy_ceiling: str,
+        memory_access: str,
+    ) -> list[dict[str, object]]:
+        manifest = self._parse_context_manifest(context_json)
+        results: list[dict[str, object]] = []
+        for entry in manifest:
+            memory_id = entry.get("memory_id")
+            if not isinstance(memory_id, str):
+                raise PermissionError("Persisted agent memory identity is malformed.")
+            memory = self.db.scalar(select(Memory).where(
+                Memory.id == memory_id,
+                Memory.owner_id == self.owner_id,
+            ))
+            available = (
+                memory_access == "owner_memory"
+                and privacy_ceiling in {"local_only", "cloud_allowed"}
+                and memory is not None
+                and memory.revoked_at is None
+                and (memory.expires_at is None or _coerce_utc(memory.expires_at) > _utcnow())
+                and memory.memory_scope == entry.get("memory_scope")
+                and memory.memory_scope in _MEMORY_SCOPES
+                and memory.memory_type == entry.get("memory_type")
+                and memory.agent_id == entry.get("agent_id")
+                and memory.source_task_id == entry.get("source_task_id")
+                and memory.source_conversation_id == entry.get("source_conversation_id")
+                and memory.source_message_id == entry.get("source_message_id")
+                and _coerce_utc(memory.updated_at).isoformat() == entry.get("updated_at")
+                and (memory.memory_scope != "agent" or memory.agent_id == agent_id)
+                and (not memory.is_private or privacy_ceiling == "local_only")
+                and memory.is_private == entry.get("is_private")
+                and hashlib.sha256(memory.content.encode("utf-8")).hexdigest() == entry.get("content_sha256")
+                and not contains_sensitive_credential({"content": memory.content, "tags": memory.tags})
+            )
+            results.append({
+                "memory_id": memory_id,
+                "memory_type": entry.get("memory_type", "fact"),
+                "memory_scope": entry.get("memory_scope", "user"),
+                "agent_id": entry.get("agent_id"),
+                "source_task_id": entry.get("source_task_id"),
+                "source_conversation_id": entry.get("source_conversation_id"),
+                "source_message_id": entry.get("source_message_id"),
+                "relevance_score": entry.get("relevance_score", 0.0),
+                "relevance_explanation": entry.get("relevance_explanation", ""),
+                "used": entry.get("used") is True,
+                "available": available,
+                "content_preview": (
+                    memory.content[:_MAX_AGENT_MEMORY_PREVIEW_CHARS] if available and memory is not None else None
+                ),
+            })
+        return results

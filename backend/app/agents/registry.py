@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from sqlalchemy import select
@@ -46,6 +46,8 @@ def _definition_payload(definition: AgentDefinition) -> dict[str, object]:
     # specializations are security-relevant routing metadata and are fingerprinted.
     if definition.task_specializations:
         payload["task_specializations"] = sorted(definition.task_specializations)
+    if definition.memory_access != "none":
+        payload["memory_access"] = definition.memory_access
     return payload
 
 
@@ -104,6 +106,7 @@ class AgentDefinition:
     enabled: bool = True
     version: int = 1
     context_access: Literal["none"] = "none"
+    memory_access: Literal["none", "owner_memory"] = "none"
     delegation_policy_version: int = 0
     allowed_child_agent_ids: tuple[str, ...] = ()
     task_specializations: frozenset[str] = frozenset()
@@ -144,6 +147,8 @@ class AgentDefinition:
             raise ValueError("Preferred model identifier is invalid.")
         if self.context_access != "none":
             raise ValueError("Agent context access must remain deny-by-default in this phase.")
+        if self.memory_access not in {"none", "owner_memory"}:
+            raise ValueError("Agent persistent-memory access policy is unsupported.")
         if self.delegation_policy_version not in {0, 1}:
             raise ValueError("Agent delegation policy version is unsupported.")
         if not isinstance(self.allowed_child_agent_ids, tuple):
@@ -173,6 +178,7 @@ class AgentExecutionContext:
     preferred_model: str | None
     privacy_ceiling: PrivacyCeiling
     context_access: Literal["none"] = "none"
+    memory_access: Literal["none", "owner_memory"] = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +329,12 @@ class AgentRegistry:
         return tuple(sorted(latest_by_id.values(), key=lambda item: item.agent_id))
 
 
-_DEFAULT_REGISTRY = AgentRegistry()
+_MEMORY_ENABLED_AGENT_DEFINITIONS = tuple(
+    replace(definition, version=2, memory_access="owner_memory")
+    for definition in DEFAULT_AGENT_DEFINITIONS
+)
+
+_DEFAULT_REGISTRY = AgentRegistry((*DEFAULT_AGENT_DEFINITIONS, *_MEMORY_ENABLED_AGENT_DEFINITIONS))
 
 
 def get_agent_registry() -> AgentRegistry:

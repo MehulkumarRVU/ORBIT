@@ -167,4 +167,32 @@ describe("ORBIT Desktop API Client", () => {
     );
     expect((fetchMock.mock.calls[0] as [string, RequestInit])[1].method).toBeUndefined();
   });
+
+  it("uses scoped memory creation, revocation, and owner-authorized agent context routes", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await orbitApi.createMemory({
+      memory_type: "note",
+      memory_scope: "agent",
+      agent_id: "orbit.developer",
+      source_task_id: null,
+      content: "Local coding convention",
+      tags: "coding",
+      importance: 4,
+      is_private: true,
+    });
+    expect(JSON.parse((fetchMock.mock.calls[0] as [string, RequestInit])[1].body as string)).toMatchObject({
+      memory_scope: "agent",
+      agent_id: "orbit.developer",
+      source_task_id: null,
+    });
+
+    await orbitApi.revokeMemory("memory-1");
+    expect(fetchMock.mock.calls[1][0]).toContain("/memory/memory-1/revoke");
+    expect((fetchMock.mock.calls[1] as [string, RequestInit])[1].method).toBe("POST");
+
+    await orbitApi.getAgentTaskMemoryContext("task/1");
+    expect(fetchMock.mock.calls[2][0]).toContain("/agent/tasks/task%2F1/memory-context");
+  });
 });

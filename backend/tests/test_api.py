@@ -20,6 +20,8 @@ from app.core.database import create_db_engine, get_db, init_db
 from app.intelligence.base import AIProviderError, ProviderResult
 from app.intelligence.router import IntelligenceRouter, RoutedResponse
 from app.main import app
+from app.memory.service import MemoryService
+from app.schemas.schemas import MemoryCreate
 from app.tools.registry import ToolRegistry
 
 
@@ -356,6 +358,75 @@ def test_memory_crud(client: TestClient) -> None:
         {"entity_type": "memory", "entity_id": mid},
     )
     assert client.delete(f"/api/v1/memory/{mid}?approval_id={approval_id}").status_code == 200
+
+
+def test_agent_memory_context_api_is_owner_scoped_and_hides_revoked_content(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = client.get("/api/v1/agent/registry")
+    assert registry.status_code == 200
+    assert next(item for item in registry.json() if item["agent_id"] == "orbit.generalist")["memory_access"] == "owner_memory"
+
+    class CapturingMemoryRouter(StubRouter):
+        def __init__(self) -> None:
+            self.messages: list[dict[str, str]] = []
+
+        async def generate_with_offline_fallback(self, messages, **options):
+            self.messages = messages
+            return await super().generate_with_offline_fallback(messages, **options)
+
+    router = CapturingMemoryRouter()
+    monkeypatch.setattr("app.api.v1.tools_and_agents.get_router", lambda: router)
+    content = "ORBIT coding dashboard uses a local-first memory policy."
+    created = client.post(
+        "/api/v1/memory",
+        json={
+            "memory_type": "project",
+            "memory_scope": "project",
+            "content": content,
+            "is_private": False,
+        },
+    )
+    assert created.status_code == 201
+    memory_id = created.json()["id"]
+
+    foreign_content = "ORBIT coding dashboard secret from another owner."
+    with app.state.test_session_factory() as db:
+        MemoryService(db, owner_id="different-owner").create_memory(
+            MemoryCreate(
+                memory_type="project",
+                memory_scope="project",
+                content=foreign_content,
+                is_private=False,
+            )
+        )
+
+    plan = client.post(
+        "/api/v1/agent/plan",
+        json={
+            "objective": "Review the ORBIT coding dashboard memory policy",
+            "agent_id": "orbit.generalist",
+            "privacy_ceiling": "cloud_allowed",
+        },
+    )
+    assert plan.status_code == 201
+    task_id = plan.json()["id"]
+    assert any(content in message["content"] for message in router.messages)
+    assert all(foreign_content not in message["content"] for message in router.messages)
+
+    context_response = client.get(f"/api/v1/agent/tasks/{task_id}/memory-context")
+    assert context_response.status_code == 200
+    context = context_response.json()
+    assert any(item["memory_id"] == memory_id and item["available"] for item in context)
+    assert all(item.get("content_preview") != foreign_content for item in context)
+
+    revoked = client.post(f"/api/v1/memory/{memory_id}/revoke")
+    assert revoked.status_code == 200
+    refreshed = client.get(f"/api/v1/agent/tasks/{task_id}/memory-context")
+    assert refreshed.status_code == 200
+    revoked_context = next(item for item in refreshed.json() if item["memory_id"] == memory_id)
+    assert revoked_context["available"] is False
+    assert revoked_context["content_preview"] is None
 
 
 def test_tool_security_and_audit(client: TestClient) -> None:

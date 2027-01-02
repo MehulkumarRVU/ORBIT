@@ -20,6 +20,7 @@ from app.schemas.schemas import (
     AgentPlanRequest,
     AgentTaskOut,
     AgentTaskExecutionJobRequest,
+    AgentMemoryContextOut,
     DecompositionPlanApprovalOut,
     DecompositionPlanEventOut,
     DecompositionPlanExecutionOut,
@@ -33,6 +34,8 @@ from app.schemas.schemas import (
 from app.security.auth import require_owner_auth
 from app.security.auth import stable_owner_id
 from app.models.entities import AgentPlanEvent
+from app.models.entities import AgentDelegation, AgentExecution
+from app.memory.service import MemoryService
 from app.security.zones import sanitize_sensitive_text
 from app.tools.registry import ToolRegistry
 
@@ -111,6 +114,7 @@ def list_agents(_actor: str = Depends(require_owner_auth)) -> list[AgentDefiniti
         version=item.version,
         definition_fingerprint=definition_fingerprint(item),
         context_access=item.context_access,
+        memory_access=item.memory_access,
         task_specializations=sorted(item.task_specializations),
     ) for item in get_agent_registry().list_enabled()]
 
@@ -122,6 +126,55 @@ def list_agent_tasks(
 ) -> list[AgentTaskOut]:
     owner_id = stable_owner_id(actor)
     return [AgentTaskOut.model_validate(t) for t in AgentOrchestrator(db, get_router()).list_tasks(owner_id=owner_id)]
+
+
+@router.get(
+    "/agent/tasks/{task_id}/memory-context",
+    response_model=list[AgentMemoryContextOut],
+)
+def get_agent_task_memory_context(
+    task_id: str,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> list[AgentMemoryContextOut]:
+    owner_id = stable_owner_id(actor)
+    task = AgentOrchestrator(db, get_router()).get_task(task_id, owner_id=owner_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Agent task not found")
+    registry = get_agent_registry()
+    try:
+        definition = registry.resolve(task.agent_id, task.registry_version)
+    except (LookupError, PermissionError) as exc:
+        raise HTTPException(status_code=409, detail="Agent memory context is unavailable for this registry version.") from exc
+    if definition_fingerprint(definition) != task.definition_fingerprint:
+        raise HTTPException(status_code=409, detail="Agent definition changed; memory context is unavailable.")
+    memory_access = definition.memory_access
+    edge = db.scalar(select(AgentDelegation).where(
+        AgentDelegation.owner_id == owner_id,
+        AgentDelegation.child_task_id == task.id,
+    ))
+    if edge is not None:
+        parent = db.get(AgentExecution, edge.parent_execution_id)
+        if parent is None or parent.owner_id != owner_id:
+            raise HTTPException(status_code=409, detail="Delegated memory authorization is unavailable.")
+        try:
+            parent_definition = registry.resolve(parent.agent_id, parent.registry_version)
+        except (LookupError, PermissionError) as exc:
+            raise HTTPException(status_code=409, detail="Delegated memory authorization is unavailable.") from exc
+        if definition_fingerprint(parent_definition) != parent.definition_fingerprint:
+            raise HTTPException(status_code=409, detail="Delegated memory authorization changed.")
+        if parent_definition.memory_access != "owner_memory":
+            memory_access = "none"
+    try:
+        context = MemoryService(db, owner_id=owner_id).context_for_display(
+            task.memory_context_json,
+            agent_id=task.agent_id,
+            privacy_ceiling=task.privacy_ceiling,
+            memory_access=memory_access,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail="Persisted agent memory context is invalid.") from exc
+    return [AgentMemoryContextOut.model_validate(item) for item in context]
 
 
 @router.post("/agent/tasks/{task_id}/approve", response_model=AgentTaskOut)

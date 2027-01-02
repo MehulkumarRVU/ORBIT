@@ -58,9 +58,9 @@ backend/
 - `POST /chat` — Send message, hybrid AI routing, persist conversation
 - `GET /conversations`, `GET /conversations/{id}`, `DELETE /conversations/{id}`
 - `GET /providers`, `GET /providers/health` — Available local & cloud providers/models
-- `GET /memory`, `POST /memory`, `PATCH /memory/{id}`, `DELETE /memory/{id}`
+- `GET /memory`, `POST /memory`, `PATCH /memory/{id}`, `POST /memory/{id}/revoke`, `DELETE /memory/{id}`
 - `GET /tools`, `POST /tools/execute`, `GET /tools/history`
-- `POST /agent/plan`, `GET /agent/tasks`, `POST /agent/tasks/{id}/approve`, `POST /agent/tasks/{id}/execute`
+- `POST /agent/plan`, `GET /agent/tasks`, `GET /agent/tasks/{id}/memory-context`, `POST /agent/tasks/{id}/approve`, `POST /agent/tasks/{id}/execute`
 - `GET/POST/PATCH/DELETE /email/drafts`, `POST /email/generate`, `POST /email/drafts/{id}/approve`
 - `GET/POST/PATCH/DELETE /freelance/leads`, `POST /freelance/proposal`, `GET/POST /freelance/income`
 - `GET/POST/PATCH/DELETE /social/accounts`, `GET/POST/PATCH/DELETE /social/posts`, `POST /social/generate`
@@ -110,6 +110,12 @@ Plan progress is derived from existing durable task, job, execution, checkpoint,
 ### M3.5 end-to-end reliability acceptance
 
 M3.5 adds an API-to-worker acceptance regression for proposal, explicit approval, separate idempotent root-job admission, sequential child completion, verified parent resumption, and owner-scoped persisted status. Existing M2/M3 tests cover cancellation, expiry, failure propagation, stale generations, registry and permission/privacy drift, Emergency Stop, uncertain side effects, duplicate reconciliation, and atomic rollback. No runtime architecture or schema change is introduced by this acceptance milestone. Results and scope limitations are recorded in the [M3.5 acceptance report](docs/audits/P2_2_4_7_M3_5_END_TO_END_ACCEPTANCE.md).
+
+### M4.1 context-aware agent memory
+
+The existing SQLite `Memory` table now carries additive scope, agent, task-provenance, revocation, and expiry metadata. User, project, task-history, and agent-specific memories are retrieved locally with bounded lexical relevance, specialization, importance, and recency ranking. Each agent definition's separate `memory_access` policy is included in its immutable fingerprint; v2 definitions opt into owner-memory retrieval while historical v1 definitions retain their original fingerprints and deny-by-default behavior. Delegated child retrieval requires both the child and parent definitions to opt in and never copies a parent's agent-private context.
+
+Planning injects at most five memory excerpts with a 5,000-character total bound as untrusted contextual data. Current instructions and SecurityAuthority/approval policy take precedence. Only owner-authorized, unexpired, unrevoked, credential-free memories are considered; private entries require an effective `local_only` privacy ceiling, and the task's privacy ceiling remains authoritative at provider dispatch. A metadata-only manifest records IDs, provenance, relevance explanations, and content hashes on `AgentTask`; it is revalidated before execution, and the display endpoint returns content previews only while that same memory remains authorized. Memory does not authorize tools, cross owner/agent boundaries, trigger automatic persistence, or bypass Emergency Stop. The desktop exposes memory scope/provenance, explicit revocation, and the current authorized context supplied during planning. Ranking is lexical, not vector/semantic search, and persisted task manifests preserve metadata rather than a copy of memory content.
 
 ### P2.2.2 SQLite job engine
 

@@ -1,5 +1,7 @@
 import type {
   AgentTask,
+  AgentDefinition,
+  AgentMemoryContext,
   ApprovalRequest,
   DecompositionPlanExecution,
   ApprovalRequestInput,
@@ -15,6 +17,7 @@ import type {
   IncomeEntry,
   MemoryItem,
   MemoryCategory,
+  MemoryScope,
   PairedDevice,
   ProviderInfo,
   SecurityStatus,
@@ -181,16 +184,22 @@ export const orbitApi = {
   },
   createMemory: (payload: {
     memory_type: MemoryCategory;
+    memory_scope: MemoryScope;
+    agent_id: string | null;
+    source_task_id: string | null;
     content: string;
     tags: string;
     importance: number;
     is_private: boolean;
   }) => request<MemoryItem>("/memory", { method: "POST", body: JSON.stringify(payload) }),
-  updateMemory: (id: string, payload: Partial<Pick<MemoryItem, "memory_type" | "content" | "tags" | "importance" | "is_private">>) =>
+  updateMemory: (id: string, payload: Partial<Pick<MemoryItem, "memory_type" | "memory_scope" | "agent_id" | "source_task_id" | "expires_at" | "content" | "tags" | "importance" | "is_private">>) =>
     request<MemoryItem>(`/memory/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  revokeMemory: (id: string) =>
+    request<MemoryItem>(`/memory/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
   deleteMemory: (id: string) => request(`/memory/${id}`, { method: "DELETE" }),
 
   // Tools & Agents
+  listAgents: () => request<AgentDefinition[]>("/agent/registry"),
   listTools: () => request<ToolSpec[]>("/tools"),
   toolHistory: () => request<ToolExecution[]>("/tools/history"),
   executeTool: (tool_name: string, argumentsMap: Record<string, unknown> = {}, approvalId?: string) =>
@@ -199,6 +208,8 @@ export const orbitApi = {
       body: JSON.stringify({ tool_name, arguments: argumentsMap, approval_id: approvalId }),
     }),
   listAgentTasks: () => request<AgentTask[]>("/agent/tasks"),
+  getAgentTaskMemoryContext: (taskId: string) =>
+    request<AgentMemoryContext[]>(`/agent/tasks/${encodeURIComponent(taskId)}/memory-context`),
   createAgentPlan: (objective: string, language = "en") =>
     request<AgentTask>("/agent/plan", {
       method: "POST",

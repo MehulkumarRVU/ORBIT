@@ -47,6 +47,8 @@ from app.models.entities import (
     SystemControlState,
     ToolExecution,
 )
+from app.memory.service import MemoryService
+from app.schemas.schemas import MemoryCreate
 from app.security.emergency_stop import trigger_emergency_stop
 from app.tools.execution_fence import ExecutionFenceLost
 
@@ -65,6 +67,7 @@ def delegation_db(tmp_path: Path):
 def _definition(
     agent_id: str, *, parent: bool = False, provider: str = "local",
     allowed_children: tuple[str, ...] | None = None,
+    memory_access: str = "none",
 ) -> AgentDefinition:
     return AgentDefinition(
         agent_id=agent_id,
@@ -75,6 +78,7 @@ def _definition(
         allowed_tool_categories=frozenset({"utility"}),
         provider_preference=provider,  # type: ignore[arg-type]
         version=1,
+        memory_access=memory_access,  # type: ignore[arg-type]
         delegation_policy_version=1 if parent else 0,
         allowed_child_agent_ids=allowed_children if parent and allowed_children is not None else ("orbit.child",) if parent else (),
     )
@@ -83,12 +87,19 @@ def _definition(
 def _running_parent(
     delegation_db, *, nested_child: bool = False, sibling: bool = False,
     parent_steps: list[dict[str, object]] | None = None,
+    parent_memory_access: str = "none",
+    child_memory_access: str = "none",
 ):
     parent_def = _definition(
         "orbit.parent", parent=True,
         allowed_children=("orbit.child", "orbit.sibling") if sibling else ("orbit.child",),
+        memory_access=parent_memory_access,
     )
-    child_def = _definition("orbit.child", provider="local") if nested_child else _definition("orbit.child", provider="cloud")
+    child_def = _definition(
+        "orbit.child",
+        provider="local" if nested_child else "cloud",
+        memory_access=child_memory_access,
+    )
     grandchild_def = _definition("orbit.grandchild") if nested_child else None
     sibling_def = _definition("orbit.sibling", provider="local") if sibling else None
     if nested_child:
@@ -159,6 +170,7 @@ def _running_parent(
         task_id=task_id, execution_id=cursor.execution_id,
         allowed_tool_categories=frozenset({"utility"}), provider_preference="local",
         preferred_model=None, privacy_ceiling="local_only", context_access="none",
+        memory_access=parent_def.memory_access,
     )
     return registry, parent_def, child_def, context, reservation, fence, cursor, task_id, job_id, child_fingerprint
 
@@ -829,13 +841,24 @@ def test_authorized_child_executes_once_through_sequential_worker(delegation_db,
         assert tool_log is not None and tool_log.tool_name == "get_time"
 
 
-def _admit_parent_for_resume(delegation_db, *, request_key: str):
+def _admit_parent_for_resume(
+    delegation_db,
+    *,
+    request_key: str,
+    parent_memory_access: str = "none",
+    child_memory_access: str = "none",
+):
     parent_steps: list[dict[str, object]] = [
         {"id": 0, "title": "Delegate bounded child", "tool": None, "arguments": {}, "status": "pending"},
         {"id": 1, "title": "Continue after child result", "tool": "get_time", "arguments": {},
          "requires_approval": False, "status": "pending"},
     ]
-    values = _running_parent(delegation_db, parent_steps=parent_steps)
+    values = _running_parent(
+        delegation_db,
+        parent_steps=parent_steps,
+        parent_memory_access=parent_memory_access,
+        child_memory_access=child_memory_access,
+    )
     registry, _parent_def, _child_def, context, reservation, fence, cursor, task_id, _job_id, _fingerprint = values
     result = admit_children(
         delegation_db, parent_context=context, parent_reservation=reservation, parent_fence=fence,
@@ -856,6 +879,87 @@ def _local_child_router():
                 )
             )
     return LocalRouter()
+
+
+@pytest.mark.parametrize("parent_memory_access", ["owner_memory", "none"])
+def test_delegated_child_memory_inherits_parent_privacy_and_agent_scope(
+    delegation_db, monkeypatch, parent_memory_access: str,
+) -> None:
+    import asyncio
+    import app.jobs.worker as worker_module
+
+    values, child = _admit_parent_for_resume(
+        delegation_db,
+        request_key=f"delegated-memory-boundary-{parent_memory_access}",
+        parent_memory_access=parent_memory_access,
+        child_memory_access="owner_memory",
+    )
+    registry = values[0]
+    child_claim = claim_delegated_child_job(
+        delegation_db, job_id=child.job_id, owner_id="owner", registry=registry,
+    )
+    authorize_delegated_child_execution(
+        delegation_db,
+        job_id=child.job_id,
+        owner_id="owner",
+        claim_token=child_claim.token,
+        claim_generation=child_claim.generation,
+        registry=registry,
+    )
+    with delegation_db() as db:
+        user_memory = MemoryService(db, owner_id="owner").create_memory(
+            MemoryCreate(
+                memory_type="preference",
+                content="For ORBIT local tasks, use a concise output format.",
+                is_private=True,
+            )
+        )
+        parent_private_memory = MemoryService(db, owner_id="owner").create_memory(
+            MemoryCreate(
+                memory_type="note",
+                memory_scope="agent",
+                agent_id="orbit.developer",
+                content="The orbit.developer agent has a private local planning note.",
+                is_private=True,
+            )
+        )
+
+    class CapturingLocalRouter:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, str]] = []
+            self.preference = ""
+            self.privacy_ceiling = ""
+
+        async def generate_with_offline_fallback(self, messages, **options):
+            self.messages = messages
+            self.preference = options["preference"]
+            self.privacy_ceiling = options["privacy_ceiling"]
+            return SimpleNamespace(
+                result=SimpleNamespace(
+                    text='[{"id":1,"title":"Read local time","tool":"get_time","arguments":{}}]'
+                )
+            )
+
+    router = CapturingLocalRouter()
+    monkeypatch.setattr(worker_module, "get_router", lambda: router)
+    worker = JobWorker(delegation_db, agent_registry=registry, poll_seconds=0.1, lease_seconds=30)
+    assert asyncio.run(worker.process_once()) is True
+
+    prompt_content = "\n".join(message["content"] for message in router.messages)
+    if parent_memory_access == "owner_memory":
+        assert user_memory.content in prompt_content
+    else:
+        assert user_memory.content not in prompt_content
+    assert parent_private_memory.content not in prompt_content
+    assert router.preference == "local"
+    assert router.privacy_ceiling == "local_only"
+    with delegation_db() as db:
+        child_task = db.get(AgentTask, child.task_id)
+        assert child_task is not None
+        manifest = json.loads(child_task.memory_context_json)
+        assert [entry["memory_id"] for entry in manifest] == (
+            [user_memory.id] if parent_memory_access == "owner_memory" else []
+        )
 
 
 def test_successful_child_completion_resumes_exact_parent_once(delegation_db, monkeypatch) -> None:

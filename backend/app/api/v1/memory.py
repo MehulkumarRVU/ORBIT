@@ -52,6 +52,21 @@ def update_memory(
     return MemoryOut.model_validate(updated)
 
 
+@router.post("/{memory_id}/revoke", response_model=MemoryOut)
+def revoke_memory(
+    memory_id: str,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> MemoryOut:
+    try:
+        revoked = MemoryService(db, owner_id=stable_owner_id(actor)).revoke_memory(memory_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if revoked is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return MemoryOut.model_validate(revoked)
+
+
 @router.delete("/{memory_id}")
 def delete_memory(
     memory_id: str,

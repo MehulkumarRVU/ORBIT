@@ -27,3 +27,4 @@
 - M3.1-M3.3: deterministic routing, proposed decomposition, explicit approval, and separate atomic admission.
 - M3.4: controlled sequential execution of admitted plans through the existing M2 worker lifecycle, with owner-scoped progress and no automatic approval or admission.
 - M3.5: end-to-end reliability and security acceptance of the M2-M3 lifecycle; see the [acceptance report](docs/audits/P2_2_4_7_M3_5_END_TO_END_ACCEPTANCE.md). This is not a production-readiness certification.
+- M4.1: context-aware retrieval from the existing owner-scoped SQLite memory store, with fingerprinted agent access policy, provenance, expiry/revocation, privacy-ceiling enforcement, and desktop context visibility. Retrieval is bounded lexical ranking, not semantic/vector search; current instructions remain authoritative.

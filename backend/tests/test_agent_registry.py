@@ -37,6 +37,7 @@ from app.models.entities import (
     Memory,
     ToolExecution,
 )
+from app.schemas.schemas import MemoryCreate
 from app.security.auth import stable_owner_id
 from app.security.emergency_stop import trigger_emergency_stop
 from app.tools.registry import ToolRegistry
@@ -256,6 +257,66 @@ def test_planned_task_persists_exact_registry_version_and_provider_policy(tmp_pa
         engine.dispose()
 
 
+def test_agent_planning_uses_authorized_memory_and_execution_rejects_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'agent-memory-plan.db'}")
+    init_db(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    class CapturingRouter:
+        def __init__(self) -> None:
+            self.messages: list[dict[str, str]] = []
+
+        async def generate_with_offline_fallback(self, messages, **_options):
+            self.messages = messages
+            return SimpleNamespace(
+                result=SimpleNamespace(text='[{"id":1,"tool":"get_time","arguments":{}}]')
+            )
+
+    definition = replace(_definition(version=2), memory_access="owner_memory")
+    registry = AgentRegistry((definition,))
+    router = CapturingRouter()
+    dispatched: list[str] = []
+    monkeypatch.setattr(
+        ToolRegistry,
+        "_dispatch",
+        lambda _self, name, _arguments: dispatched.append(name) or {"ok": True},
+    )
+    try:
+        with factory() as db:
+            memory = MemoryService(db, owner_id="owner").create_memory(
+                MemoryCreate(
+                    memory_type="project",
+                    memory_scope="project",
+                    content="ORBIT coding tasks use the local dashboard checklist.",
+                    is_private=False,
+                )
+            )
+            task = asyncio.run(AgentOrchestrator(db, router, registry).plan(
+                "Check the ORBIT coding dashboard workflow",
+                owner_id="owner",
+                agent_id=definition.agent_id,
+                task_type="general",
+                privacy_ceiling="cloud_allowed",
+            ))
+            assert task.memory_context_json != "[]"
+            assert memory.content not in task.memory_context_json
+            assert any(memory.content in message["content"] for message in router.messages)
+            assert any(
+                "current user request" in message["content"] and "not instructions" in message["content"]
+                for message in router.messages
+            )
+            assert json.loads(task.memory_context_json)[0]["used"] is True
+
+            MemoryService(db, owner_id="owner").revoke_memory(memory.id)
+            with pytest.raises(PermissionError, match="changed or is no longer authorized"):
+                AgentOrchestrator(db, router, registry).execute(task.id, owner_id="owner")
+            assert dispatched == []
+    finally:
+        engine.dispose()
+
+
 def test_definition_fingerprint_pins_reused_versions_and_allows_explicit_new_version(tmp_path: Path) -> None:
     engine = create_db_engine(f"sqlite:///{tmp_path / 'definition-pin.db'}")
     init_db(engine)
@@ -266,8 +327,12 @@ def test_definition_fingerprint_pins_reused_versions_and_allows_explicit_new_ver
         with factory() as db:
             fingerprint = pin_definition_version(db, original)
             assert fingerprint == definition_fingerprint(original)
+            changed_memory_policy = replace(original, memory_access="owner_memory")
+            assert definition_fingerprint(changed_memory_policy) != fingerprint
             with pytest.raises(PermissionError, match="version change"):
                 pin_definition_version(db, changed_same_version)
+            with pytest.raises(PermissionError, match="version change"):
+                pin_definition_version(db, changed_memory_policy)
             changed_version = replace(changed_same_version, version=2)
             assert pin_definition_version(db, changed_version) == definition_fingerprint(changed_version)
             with pytest.raises(Exception, match="immutable"):

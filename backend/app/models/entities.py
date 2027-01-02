@@ -87,11 +87,14 @@ class Memory(Base):
     __tablename__ = "memories"
     __table_args__ = (
         Index("uq_memories_owner_type_key_private", "owner_id", "memory_type", "memory_key", "is_private", unique=True),
+        Index("ix_memories_owner_scope_agent_active", "owner_id", "memory_scope", "agent_id", "revoked_at", "expires_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     owner_id: Mapped[str] = mapped_column(String(80), default="owner", server_default=text("'owner'"), index=True)
     memory_type: Mapped[str] = mapped_column(String(40), default="fact", index=True)
+    memory_scope: Mapped[str] = mapped_column(String(20), default="user", server_default=text("'user'"), index=True)
+    agent_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     content: Mapped[str] = mapped_column(Text)
     tags: Mapped[str] = mapped_column(String(300), default="")
     importance: Mapped[int] = mapped_column(Integer, default=3)  # 1..5
@@ -99,9 +102,11 @@ class Memory(Base):
     memory_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
     source_conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     source_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class AgentDefinitionVersion(Base):
@@ -149,6 +154,7 @@ class AgentTask(Base):
     decomposition_status: Mapped[str] = mapped_column(String(30), default="not_required", server_default=text("'not_required'"))
     decomposition_json: Mapped[str] = mapped_column(Text, default="[]", server_default=text("'[]'"))
     decomposition_fingerprint: Mapped[str] = mapped_column(String(64), default="", server_default=text("''"))
+    memory_context_json: Mapped[str] = mapped_column(Text, default="[]", server_default=text("'[]'"))
     objective: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="planned", index=True)  # planned | awaiting_approval | running | completed | failed
     steps_json: Mapped[str] = mapped_column(Text, default="[]")

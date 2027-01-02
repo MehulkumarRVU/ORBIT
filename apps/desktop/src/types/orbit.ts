@@ -13,6 +13,7 @@ export type OrbState = "idle" | "listening" | "thinking" | "speaking";
 export type ChatLanguage = "en" | "hi" | "hinglish";
 export type ChatLanguagePreference = ChatLanguage | "auto";
 export type MemoryCategory = "fact" | "preference" | "project" | "contact" | "goal" | "rule" | "note";
+export type MemoryScope = "user" | "project" | "task" | "agent";
 
 export interface HealthResponse {
   status: string;
@@ -141,6 +142,8 @@ export interface ProviderInfo {
 export interface MemoryItem {
   id: string;
   memory_type: MemoryCategory;
+  memory_scope: MemoryScope;
+  agent_id: string | null;
   content: string;
   tags: string;
   importance: number;
@@ -148,9 +151,43 @@ export interface MemoryItem {
   memory_key: string | null;
   source_conversation_id: string | null;
   source_message_id: string | null;
+  source_task_id: string | null;
   created_at: string;
   updated_at: string;
   expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface AgentMemoryContext {
+  memory_id: string;
+  memory_type: MemoryCategory;
+  memory_scope: MemoryScope;
+  agent_id: string | null;
+  source_task_id: string | null;
+  source_conversation_id: string | null;
+  source_message_id: string | null;
+  relevance_score: number;
+  relevance_explanation: string;
+  used: boolean;
+  available: boolean;
+  content_preview: string | null;
+}
+
+export interface AgentDefinition {
+  agent_id: string;
+  display_name: string;
+  description: string;
+  role: string;
+  capabilities: string[];
+  allowed_tool_categories: string[];
+  provider_preference: string;
+  preferred_model: string | null;
+  enabled: boolean;
+  version: number;
+  definition_fingerprint: string;
+  context_access: string;
+  memory_access: "none" | "owner_memory";
+  task_specializations: string[];
 }
 
 export interface ToolSpec {
@@ -173,6 +210,9 @@ export interface ToolExecution {
 
 export interface AgentTask {
   id: string;
+  agent_id: string;
+  registry_version: number;
+  privacy_ceiling: string;
   objective: string;
   status: string;
   steps_json: string;
@@ -181,6 +221,7 @@ export interface AgentTask {
   decomposition_status: string;
   decomposition_json: string;
   decomposition_fingerprint: string;
+  memory_context_json: string;
   created_at: string;
   updated_at: string;
 }

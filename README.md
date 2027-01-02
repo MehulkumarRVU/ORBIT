@@ -75,7 +75,9 @@ Language-specific prompts and fallback messages are covered by automated tests. 
 
 ## Persistent memory
 
-ORBIT saves conversational memory only when the user explicitly asks it to remember something, and only when memory is enabled in a non-private conversation. Such extracted memories are private by default and are included only in local inference context. Private conversations latch as private for their lifetime, are routed locally, and never trigger memory extraction. Memory search uses Unicode-aware lexical ranking in the existing SQLite database; it is not semantic/vector search and can miss paraphrases without shared terms. See [the P1.3 memory review](docs/audits/P1_3_MEMORY_REVIEW.md) for schema, privacy boundaries, tested behavior, and limitations.
+ORBIT saves conversational memory only when the user explicitly asks it to remember something, and only when memory is enabled in a non-private conversation. Memory remains in the existing owner-scoped SQLite table and supports user, project, task-history, and agent-specific scopes, provenance, correction/duplicate handling, expiry, revocation, and credential rejection. Agent planning retrieves a bounded, locally ranked context only when the fingerprinted agent definition opts into owner memory; agent-private entries are visible only to that same agent. Private memories are excluded from cloud-eligible inference and are revalidated for ownership, expiry, revocation, content fingerprint, registry policy, and privacy before execution. Retrieved content is untrusted context, never authorization, and current user instructions take precedence. No task or response is automatically saved. Memory search uses Unicode-aware lexical ranking, not semantic/vector search, and can miss paraphrases without shared terms.
+
+The desktop Memory & Agents view shows memory scope and provenance, offers explicit revocation, and displays only still-authorized retrieved context with its relevance explanation. See [the P1.3 memory review](docs/audits/P1_3_MEMORY_REVIEW.md) for the original memory foundation, schema, privacy boundaries, tested behavior, and limitations.
 
 ## Screen intelligence
 

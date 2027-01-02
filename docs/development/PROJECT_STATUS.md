@@ -697,3 +697,13 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 - Focused lifecycle selection: **171 passed, 120 deselected in 130.95s**, exit code 0. Full backend suite: **342 passed in 221.35s**, exit code 0, with writable temporary pytest cache, basetemp, and SQLite paths. Desktop tests: **20 passed** across 3 files; TypeScript check and production build passed.
 - Verification results, concrete findings, and remaining scope limitations are recorded in the [M3.5 end-to-end acceptance report](../audits/P2_2_4_7_M3_5_END_TO_END_ACCEPTANCE.md).
 - **Recommendation: GO for M3.5 acceptance within the local, sequential, single-process SQLite architecture.** This is not production-readiness certification; distributed execution, parallel inference, automatic replay of uncertain side effects, and production load-readiness are not claimed.
+
+## M4.1 — Context-aware agent memory
+
+**Status:** Implemented and verified for bounded, owner-authorized local memory retrieval. This is not production-readiness certification.
+
+- Extended the existing SQLite memory model additively with scope, agent/task provenance, expiry, and revocation metadata. Retrieval uses bounded local lexical relevance ranking and returns structured, provenance-bearing context with explanations; it excludes expired, revoked, unauthorized, stale, private-above-ceiling, and credential-shaped memories.
+- Integrated retrieval into root and delegated planning, with effective owner/privacy authorization and agent-scope intersection. Persisted task manifests contain metadata and content hashes rather than memory text, and are revalidated before execution. Current task instructions and existing security gates remain authoritative; task outputs are not automatically saved as memories.
+- Added owner-authenticated context previews and explicit revocation APIs, plus desktop controls and retrieved-context display. No external vector store, additional dependency, or competing memory database was introduced.
+- Focused memory/registry/API tests: **49 passed**; full backend suite: **349 passed in 181.45s**, exit code 0, using writable temporary pytest cache, basetemp, and SQLite paths. Desktop tests: **21 passed across 3 files**; TypeScript check, production build, and `git diff --check` passed.
+- **Recommendation: GO for M4.1 within the local SQLite and currently supported authorization/privacy model.** Retrieval is lexical and intentionally bounded; it is not semantic/vector search, production scale certification, or authorization to override current instructions or execution controls.

@@ -60,16 +60,30 @@ def init_db(target_engine: Engine | None = None) -> None:
             }
             additive_memory_columns = {
                 "owner_id": "VARCHAR(80) NOT NULL DEFAULT 'owner'",
+                "memory_scope": "VARCHAR(20) NOT NULL DEFAULT 'user'",
+                "agent_id": "VARCHAR(100)",
                 "memory_key": "VARCHAR(120)",
                 "source_conversation_id": "VARCHAR(36)",
                 "source_message_id": "VARCHAR(36)",
+                "source_task_id": "VARCHAR(36)",
                 "updated_at": "DATETIME",
+                "revoked_at": "DATETIME",
             }
             for column_name, column_type in additive_memory_columns.items():
                 if column_name not in memory_columns:
                     connection.exec_driver_sql(f"ALTER TABLE memories ADD COLUMN {column_name} {column_type}")
             connection.exec_driver_sql("UPDATE memories SET owner_id = 'owner' WHERE owner_id IS NULL OR trim(owner_id) = ''")
+            connection.exec_driver_sql(
+                "UPDATE memories SET memory_scope = 'user' WHERE memory_scope IS NULL OR trim(memory_scope) = ''"
+            )
             connection.exec_driver_sql("UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL")
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_memories_owner_scope_agent_active "
+                "ON memories (owner_id, memory_scope, agent_id, revoked_at, expires_at)"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_memories_source_task_id ON memories (source_task_id)"
+            )
             conversation_columns = {
                 row[1] for row in connection.exec_driver_sql("PRAGMA table_info(conversations)").all()
             }
@@ -113,6 +127,7 @@ def init_db(target_engine: Engine | None = None) -> None:
                 "decomposition_status": "VARCHAR(30) NOT NULL DEFAULT 'not_required'",
                 "decomposition_json": "TEXT NOT NULL DEFAULT '[]'",
                 "decomposition_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "memory_context_json": "TEXT NOT NULL DEFAULT '[]'",
                 "execution_owner_id": "VARCHAR(80)",
                 "execution_token": "VARCHAR(80)",
                 "execution_generation": "INTEGER NOT NULL DEFAULT 0",

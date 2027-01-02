@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import create_db_engine, init_db
 from app.memory.service import MemoryService
-from app.models.entities import Memory
+from app.models.entities import AgentTask, Memory
 from app.schemas.schemas import MemoryCreate
 
 
@@ -110,6 +111,14 @@ def test_credentials_are_rejected_and_hindi_retrieval_is_unicode_safe(tmp_path: 
                 pass
             else:
                 raise AssertionError("credential-like text must not be stored in memory")
+            with pytest.raises(PermissionError, match="Credential material"):
+                service.create_memory(
+                    MemoryCreate(
+                        memory_type="note",
+                        content="Safe note",
+                        tags="API_KEY: sk-example-credential-value",
+                    )
+                )
             assert db.scalar(select(func.count(Memory.id))) == 1
     finally:
         engine.dispose()
@@ -181,6 +190,252 @@ def test_memory_persists_after_sqlite_engine_restart(tmp_path: Path) -> None:
         restarted_engine.dispose()
 
 
+def test_agent_context_enforces_owner_agent_privacy_expiry_and_revocation(tmp_path: Path) -> None:
+    engine, session_maker = _session_maker(tmp_path, "agent_memory_scope.db")
+    try:
+        with session_maker() as db:
+            owner_memory = MemoryService(db, owner_id="owner").create_memory(
+                MemoryCreate(
+                    memory_type="project",
+                    memory_scope="project",
+                    content="ORBIT coding dashboard uses local SQLite context retrieval.",
+                    is_private=False,
+                )
+            )
+            private_memory = MemoryService(db, owner_id="owner").create_memory(
+                MemoryCreate(
+                    memory_type="preference",
+                    content="For ORBIT coding tasks, prefer a concise local implementation.",
+                    is_private=True,
+                )
+            )
+            agent_memory = MemoryService(db, owner_id="owner").create_memory(
+                MemoryCreate(
+                    memory_type="note",
+                    memory_scope="agent",
+                    agent_id="orbit.developer",
+                    content="ORBIT coding tasks use the developer agent's local checklist.",
+                    is_private=False,
+                )
+            )
+            other_agent_memory = MemoryService(db, owner_id="owner").create_memory(
+                MemoryCreate(
+                    memory_type="note",
+                    memory_scope="agent",
+                    agent_id="orbit.researcher",
+                    content="ORBIT coding research checklist for another agent.",
+                    is_private=False,
+                )
+            )
+            other_owner_memory = MemoryService(db, owner_id="other-owner").create_memory(
+                MemoryCreate(
+                    memory_type="fact",
+                    content="ORBIT coding context belonging to another owner.",
+                    is_private=False,
+                )
+            )
+            expired_memory = MemoryService(db, owner_id="owner").create_memory(
+                MemoryCreate(
+                    memory_type="note",
+                    content="ORBIT coding expired context.",
+                    is_private=False,
+                )
+            )
+            expired_memory.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+
+            service = MemoryService(db, owner_id="owner")
+            retrieved = service.retrieve_agent_context(
+                "ORBIT coding dashboard local",
+                agent_id="orbit.developer",
+                specialization="software development coding",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            ids = {item.memory.id for item in retrieved}
+            assert {owner_memory.id, private_memory.id, agent_memory.id} <= ids
+            assert other_agent_memory.id not in ids
+            assert other_owner_memory.id not in ids
+            assert expired_memory.id not in ids
+            assert all(item.relevance_explanation for item in retrieved)
+
+            cloud_context = service.retrieve_agent_context(
+                "ORBIT coding dashboard local",
+                agent_id="orbit.developer",
+                specialization="coding",
+                privacy_ceiling="cloud_allowed",
+                memory_access="owner_memory",
+            )
+            assert private_memory.id not in {item.memory.id for item in cloud_context}
+            assert service.retrieve_agent_context(
+                "ORBIT coding dashboard local",
+                agent_id="orbit.developer",
+                specialization="coding",
+                privacy_ceiling="local_only",
+                memory_access="none",
+            ) == []
+
+            manifest = service.context_manifest(retrieved)
+            displayed = service.context_for_display(
+                manifest,
+                agent_id="orbit.developer",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            assert all(item["available"] and item["content_preview"] for item in displayed)
+            stale_manifest = service.context_manifest([
+                next(item for item in retrieved if item.memory.id == owner_memory.id)
+            ])
+            owner_memory.content += " corrected"
+            db.commit()
+            with pytest.raises(PermissionError, match="changed or is no longer authorized"):
+                service.assert_context_current(
+                    stale_manifest,
+                    agent_id="orbit.developer",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+            agent_manifest = service.context_manifest([
+                next(item for item in retrieved if item.memory.id == agent_memory.id)
+            ])
+            service.revoke_memory(agent_memory.id)
+            with pytest.raises(PermissionError, match="changed or is no longer authorized"):
+                service.assert_context_current(
+                    agent_manifest,
+                    agent_id="orbit.developer",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+            revoked_display = service.context_for_display(
+                manifest,
+                agent_id="orbit.developer",
+                privacy_ceiling="local_only",
+                memory_access="owner_memory",
+            )
+            agent_entry = next(item for item in revoked_display if item["memory_id"] == agent_memory.id)
+            assert agent_entry["available"] is False
+            assert agent_entry["content_preview"] is None
+    finally:
+        engine.dispose()
+
+
+def test_scoped_memory_keys_and_context_size_limits(tmp_path: Path) -> None:
+    engine, session_maker = _session_maker(tmp_path, "memory_scope_keys.db")
+    try:
+        with session_maker() as db:
+            service = MemoryService(db)
+            user_memory = service.upsert_memory(
+                MemoryCreate(memory_type="preference", content="ORBIT coding editor setting."),
+                memory_key="editor",
+            ).memory
+            project_memory = service.upsert_memory(
+                MemoryCreate(
+                    memory_type="preference",
+                    memory_scope="project",
+                    content="ORBIT coding project editor setting.",
+                ),
+                memory_key="editor",
+            ).memory
+            assert user_memory.memory_key != project_memory.memory_key
+
+            long_memory = service.create_memory(
+                MemoryCreate(
+                    memory_type="note",
+                    content=("ORBIT coding context " * 150),
+                    is_private=False,
+                )
+            )
+            retrieved = service.retrieve_agent_context(
+                "ORBIT coding context",
+                agent_id="orbit.developer",
+                specialization="coding",
+                privacy_ceiling="cloud_allowed",
+                memory_access="owner_memory",
+            )
+            assert len(retrieved) <= 5
+            assert sum(len(item.context_text) for item in retrieved) <= 5000
+            assert len(next(item for item in retrieved if item.memory.id == long_memory.id).context_text) <= 1600
+            with pytest.raises(PermissionError, match="size limit"):
+                service.context_for_display(
+                    " " * 16001,
+                    agent_id="orbit.developer",
+                    privacy_ceiling="local_only",
+                    memory_access="owner_memory",
+                )
+    finally:
+        engine.dispose()
+
+
+def test_task_history_memory_requires_owned_source_and_preserves_task_privacy(tmp_path: Path) -> None:
+    engine, session_maker = _session_maker(tmp_path, "memory_task_provenance.db")
+    try:
+        with session_maker() as db:
+            cloud_task = AgentTask(
+                owner_id="owner",
+                privacy_ceiling="cloud_allowed",
+                objective="Reviewed a cloud-eligible dashboard task",
+                status="completed",
+                steps_json="[]",
+            )
+            local_task = AgentTask(
+                owner_id="owner",
+                privacy_ceiling="local_only",
+                objective="Reviewed a local-only task",
+                status="completed",
+                steps_json="[]",
+            )
+            foreign_task = AgentTask(
+                owner_id="other-owner",
+                privacy_ceiling="cloud_allowed",
+                objective="Task belonging to another owner",
+                status="completed",
+                steps_json="[]",
+            )
+            db.add_all([cloud_task, local_task, foreign_task])
+            db.commit()
+            service = MemoryService(db, owner_id="owner")
+            task_memory = service.create_memory(
+                MemoryCreate(
+                    memory_type="note",
+                    memory_scope="task",
+                    source_task_id=cloud_task.id,
+                    content="Dashboard task completed with a local SQLite check.",
+                    is_private=False,
+                )
+            )
+            assert task_memory.source_task_id == cloud_task.id
+            assert task_memory.expires_at is not None
+            expiration = (
+                task_memory.expires_at.replace(tzinfo=timezone.utc)
+                if task_memory.expires_at.tzinfo is None
+                else task_memory.expires_at
+            )
+            assert expiration > datetime.now(timezone.utc)
+
+            with pytest.raises(PermissionError, match="Local-only task provenance"):
+                service.create_memory(
+                    MemoryCreate(
+                        memory_type="note",
+                        memory_scope="task",
+                        source_task_id=local_task.id,
+                        content="Local task output must stay private.",
+                        is_private=False,
+                    )
+                )
+            with pytest.raises(PermissionError, match="not owned"):
+                service.create_memory(
+                    MemoryCreate(
+                        memory_type="note",
+                        memory_scope="task",
+                        source_task_id=foreign_task.id,
+                        content="Foreign provenance is invalid.",
+                        is_private=False,
+                    )
+                )
+    finally:
+        engine.dispose()
+
+
 def test_legacy_memory_and_conversation_tables_get_additive_privacy_and_provenance_columns(
     tmp_path: Path,
 ) -> None:
@@ -229,7 +484,10 @@ def test_legacy_memory_and_conversation_tables_get_additive_privacy_and_provenan
                 "SELECT updated_at FROM memories WHERE id = 'legacy-memory'"
             ).scalar_one()
         assert "is_private" in conversation_columns
-        assert {"memory_key", "source_conversation_id", "source_message_id", "updated_at"} <= memory_columns
+        assert {
+            "memory_key", "memory_scope", "agent_id", "source_conversation_id",
+            "source_message_id", "source_task_id", "updated_at", "revoked_at",
+        } <= memory_columns
         assert old_updated_at.startswith("2020-01-01")
     finally:
         engine.dispose()

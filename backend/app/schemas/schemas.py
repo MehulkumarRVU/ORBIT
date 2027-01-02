@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ORMBase(BaseModel):
@@ -102,27 +102,46 @@ class ProviderInfo(BaseModel):
 
 # --- Memory ---
 MemoryCategory = Literal["fact", "preference", "project", "contact", "goal", "rule", "note"]
+MemoryScope = Literal["user", "project", "task", "agent"]
 
 
 class MemoryCreate(BaseModel):
     memory_type: MemoryCategory = "fact"
+    memory_scope: MemoryScope = "user"
+    agent_id: str | None = Field(default=None, min_length=3, max_length=100)
     content: str = Field(min_length=1, max_length=4000)
     tags: str = ""
     importance: int = Field(default=3, ge=1, le=5)
     is_private: bool = True
+    source_task_id: str | None = Field(default=None, min_length=1, max_length=36)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_memory_scope(self) -> MemoryCreate:
+        if (self.memory_scope == "agent") != (self.agent_id is not None):
+            raise ValueError("Agent-scoped memories require an agent ID and other scopes forbid one.")
+        if self.memory_scope == "task" and self.source_task_id is None:
+            raise ValueError("Task-history memories require their source task ID.")
+        return self
 
 
 class MemoryUpdate(BaseModel):
     memory_type: MemoryCategory | None = None
+    memory_scope: MemoryScope | None = None
+    agent_id: str | None = Field(default=None, min_length=3, max_length=100)
     content: str | None = Field(default=None, min_length=1, max_length=4000)
     tags: str | None = None
     importance: int | None = Field(default=None, ge=1, le=5)
     is_private: bool | None = None
+    source_task_id: str | None = Field(default=None, min_length=1, max_length=36)
+    expires_at: datetime | None = None
 
 
 class MemoryOut(ORMBase):
     id: str
     memory_type: str
+    memory_scope: str = "user"
+    agent_id: str | None = None
     content: str
     tags: str
     importance: int
@@ -130,9 +149,26 @@ class MemoryOut(ORMBase):
     memory_key: str | None
     source_conversation_id: str | None
     source_message_id: str | None
+    source_task_id: str | None = None
     created_at: datetime
     updated_at: datetime
     expires_at: datetime | None
+    revoked_at: datetime | None = None
+
+
+class AgentMemoryContextOut(BaseModel):
+    memory_id: str
+    memory_type: str
+    memory_scope: str
+    agent_id: str | None = None
+    source_task_id: str | None = None
+    source_conversation_id: str | None = None
+    source_message_id: str | None = None
+    relevance_score: float
+    relevance_explanation: str
+    used: bool
+    available: bool
+    content_preview: str | None = None
 
 
 # --- Tools ---
@@ -242,6 +278,7 @@ class AgentTaskOut(ORMBase):
     decomposition_status: str = "not_required"
     decomposition_json: str = "[]"
     decomposition_fingerprint: str = ""
+    memory_context_json: str = "[]"
     last_execution_id: str | None = None
     objective: str
     status: str
@@ -265,6 +302,7 @@ class AgentDefinitionOut(BaseModel):
     version: int
     definition_fingerprint: str
     context_access: str
+    memory_access: str = "none"
     task_specializations: list[str] = Field(default_factory=list)
 
 
