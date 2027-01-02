@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Generator
 import json
 from pathlib import Path
@@ -116,6 +117,8 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestCli
     test_engine = create_db_engine(f"sqlite:///{db_file}")
     TestingSession = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False)
     init_db(target_engine=test_engine)
+    previous_test_session_factory = getattr(app.state, "test_session_factory", None)
+    app.state.test_session_factory = TestingSession
 
     def override_db() -> Generator[Session, None, None]:
         db = TestingSession()
@@ -136,6 +139,10 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestCli
 
     app.dependency_overrides.clear()
     app.state.disable_job_worker = False
+    if previous_test_session_factory is None:
+        delattr(app.state, "test_session_factory")
+    else:
+        app.state.test_session_factory = previous_test_session_factory
     test_engine.dispose()
 
 
@@ -486,6 +493,131 @@ def test_decomposition_approval_api_requires_exact_fingerprint_and_separate_job_
     assert [event["event_type"] for event in events.json()] == ["proposed", "approved"]
     assert "Research relevant local project files" not in events.text
     assert "binding_sha256" not in events.text
+
+
+def test_complex_request_runs_full_approved_plan_lifecycle_through_parent_result(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal = json.dumps([
+        {
+            "id": "research",
+            "description": "Research relevant local project files and summarize behavior.",
+            "required_capabilities": ["tool.category.files"],
+            "task_type": "research",
+            "depends_on": [],
+            "expected_output": "A concise findings summary.",
+        },
+        {
+            "id": "implement",
+            "description": "Implement the approved bounded code change from findings.",
+            "required_capabilities": ["tool.category.developer"],
+            "task_type": "coding",
+            "depends_on": ["research"],
+            "expected_output": "A bounded code change.",
+        },
+    ])
+
+    class DecompositionRouter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_with_offline_fallback(
+            self, _messages: list[dict[str, str]], **_options: Any,
+        ) -> SimpleNamespace:
+            self.calls += 1
+            text = "[]" if self.calls == 1 else proposal
+            return SimpleNamespace(result=SimpleNamespace(text=text))
+
+    class LocalExecutionRouter:
+        async def generate_with_offline_fallback(
+            self, _messages: list[dict[str, str]], **_options: Any,
+        ) -> SimpleNamespace:
+            return SimpleNamespace(result=SimpleNamespace(
+                text='[{"id":1,"title":"Report","tool":null,"arguments":{},"requires_approval":false}]'
+            ))
+
+    monkeypatch.setattr("app.api.v1.tools_and_agents.get_router", lambda: DecompositionRouter())
+    planned = client.post(
+        "/api/v1/agent/plan",
+        json={"objective": "Research the current API, then implement a fix and finally run regression tests."},
+    )
+    assert planned.status_code == 201
+    root = planned.json()
+    assert root["agent_id"] == "orbit.coordinator"
+    assert root["decomposition_status"] == "proposed"
+
+    headers = {"Idempotency-Key": "m35-full-lifecycle-root"}
+    assert client.post(
+        "/api/v1/jobs",
+        json={"task_id": root["id"], "approval_ids": []},
+        headers=headers,
+    ).status_code == 409
+
+    approved = client.post(
+        f"/api/v1/agent/tasks/{root['id']}/decomposition/decision",
+        json={"decision": "approve", "plan_fingerprint": root["decomposition_fingerprint"]},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    admitted = client.post(
+        "/api/v1/jobs",
+        json={"task_id": root["id"], "approval_ids": []},
+        headers=headers,
+    )
+    assert admitted.status_code == 202
+    assert client.post(
+        "/api/v1/jobs",
+        json={"task_id": root["id"], "approval_ids": []},
+        headers=headers,
+    ).json()["id"] == admitted.json()["id"]
+
+    import app.jobs.worker as worker_module
+    from app.agents.registry import get_agent_registry
+    from app.jobs.service import utcnow
+    from app.jobs.worker import JobWorker
+    from app.models.entities import DailyPolicyLimit
+
+    monkeypatch.setattr(worker_module, "get_router", LocalExecutionRouter)
+    with app.state.test_session_factory() as db:
+        db.add(DailyPolicyLimit(
+            action_type="agent_delegate",
+            max_per_day=10,
+            used_today=0,
+            quota_date=utcnow().date().isoformat(),
+            enabled=True,
+        ))
+        db.commit()
+        worker = JobWorker(app.state.test_session_factory, agent_registry=get_agent_registry())
+    assert asyncio.run(worker.process_once()) is True
+    assert asyncio.run(worker.process_once()) is True
+
+    interrupted_status = client.get(f"/api/v1/agent/tasks/{root['id']}/decomposition/status")
+    assert interrupted_status.status_code == 200
+    assert interrupted_status.json()["tasks"][0]["status"] == "completed"
+    assert interrupted_status.json()["tasks"][1]["status"] == "pending"
+
+    worker = JobWorker(app.state.test_session_factory, agent_registry=get_agent_registry())
+    for _ in range(6):
+        if not asyncio.run(worker.process_once()):
+            break
+    else:
+        pytest.fail("The bounded lifecycle did not reach an idle worker state.")
+
+    status = client.get(f"/api/v1/agent/tasks/{root['id']}/decomposition/status")
+    assert status.status_code == 200
+    assert status.json()["approval_status"] == "approved"
+    assert status.json()["orchestration_status"] == "completed"
+    assert [item["status"] for item in status.json()["tasks"]] == ["completed", "completed"]
+
+    persisted_root = next(
+        task for task in client.get("/api/v1/agent/tasks").json()
+        if task["id"] == root["id"]
+    )
+    assert persisted_root["status"] == "completed"
+    final_step = json.loads(persisted_root["steps_json"])[0]
+    assert final_step["status"] == "completed"
+    assert len(final_step["output"]["delegated_children"]) == 2
+    assert client.get(f"/api/v1/agent/tasks/{root['id']}/decomposition/events").status_code == 200
 
 
 def test_background_job_cancel_api_is_authenticated_and_owner_scoped(client: TestClient) -> None:

@@ -26,3 +26,4 @@
 - M2.1-M2.5: durable, sequential delegated execution and verified parent resumption.
 - M3.1-M3.3: deterministic routing, proposed decomposition, explicit approval, and separate atomic admission.
 - M3.4: controlled sequential execution of admitted plans through the existing M2 worker lifecycle, with owner-scoped progress and no automatic approval or admission.
+- M3.5: end-to-end reliability and security acceptance of the M2-M3 lifecycle; see the [acceptance report](docs/audits/P2_2_4_7_M3_5_END_TO_END_ACCEPTANCE.md). This is not a production-readiness certification.

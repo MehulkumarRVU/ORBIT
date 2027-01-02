@@ -503,8 +503,21 @@ def test_admitted_plan_executes_one_dependency_ready_child_at_a_time(
             assert status["current_subtask_id"] == plan_items[1]["id"]
             assert [item["status"] for item in status["tasks"]] == ["completed", "pending"]
             assert parent is not None and parent.status == "waiting_children"
+            completion_events = list(db.scalars(select(AgentPlanEvent).where(
+                AgentPlanEvent.approval_id == approval.id,
+                AgentPlanEvent.event_type == "subtask_completed",
+            )).all())
+            completed_ordinals = sorted(json.loads(event.detail_json)["ordinal"] for event in completion_events)
+            assert completed_ordinals == [0]
 
         assert asyncio.run(worker.process_once()) is True
+        with factory() as db:
+            completion_events = list(db.scalars(select(AgentPlanEvent).where(
+                AgentPlanEvent.approval_id == approval.id,
+                AgentPlanEvent.event_type == "subtask_completed",
+            )).all())
+            completed_ordinals = sorted(json.loads(event.detail_json)["ordinal"] for event in completion_events)
+            assert completed_ordinals == [0, 1]
         from app.agents.parent_resumption import reconcile_parent_resumptions
 
         assert reconcile_parent_resumptions(

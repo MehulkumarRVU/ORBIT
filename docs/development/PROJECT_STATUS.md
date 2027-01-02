@@ -685,3 +685,15 @@ Next gate: user approval of the independent verification. P2.2.4.4 remains unaut
 - Focused plan/API integration tests: **22 passed in 24.31s**, exit code 0. Full backend suite: **341 passed in 275.67s**, exit code 0, using writable temporary pytest cache, basetemp, and SQLite paths. Desktop tests: **20 passed** across 3 files; `npx tsc --noEmit` and production `npm run build` passed; `git diff --check` passed.
 - **Recommendation: GO for M3.4 within the single-process sequential SQLite scope.** Distributed workers, parallel inference, automatic approval, and replay of uncertain side effects are not covered or authorized.
 - Report: `docs/audits/P2_2_4_7_M3_4_CONTROLLED_ORCHESTRATION.md`.
+
+## P2.2.4.7 M3.5 — End-to-end orchestration reliability and acceptance
+
+**Status:** Acceptance work completed for the existing M2-M3 lifecycle; this is not production-readiness certification.
+
+- Added an API-to-worker integration regression covering complex-request coordinator routing, proposal-only state, rejection of job admission before approval, explicit approval, separate idempotent root-job admission, two dependency-ordered children, verified parent resumption, completed root result, and owner-scoped status/events.
+- Extended the sequential-plan assertion to verify the persisted subtask-completion audit events contain exactly one entry per completed child ordinal.
+- Existing lifecycle coverage verifies failure/cancellation/expiry propagation, crash recovery, uncertain external side effects are not replayed, duplicate completion/reconciliation behavior, stale claims/generations, registry and permission/privacy drift, wrong-owner isolation, Emergency Stop, admission rollback, invalid result provenance, and ordinary job API bypass rejection.
+- The integration fixture explicitly seeds the required active `agent_delegate` daily policy in its disposable SQLite database. The first run exposed this missing fixture prerequisite; it was not a runtime defect. No production source or schema changes were required.
+- Focused lifecycle selection: **171 passed, 120 deselected in 130.95s**, exit code 0. Full backend suite: **342 passed in 221.35s**, exit code 0, with writable temporary pytest cache, basetemp, and SQLite paths. Desktop tests: **20 passed** across 3 files; TypeScript check and production build passed.
+- Verification results, concrete findings, and remaining scope limitations are recorded in the [M3.5 end-to-end acceptance report](../audits/P2_2_4_7_M3_5_END_TO_END_ACCEPTANCE.md).
+- **Recommendation: GO for M3.5 acceptance within the local, sequential, single-process SQLite architecture.** This is not production-readiness certification; distributed execution, parallel inference, automatic replay of uncertain side effects, and production load-readiness are not claimed.
