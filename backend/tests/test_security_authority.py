@@ -615,8 +615,10 @@ def test_security_models_preserve_existing_tables(test_env) -> None:
         "system_control_state",
         "approval_requests",
         "daily_policy_limits",
-            "background_jobs",
-            "background_job_events",
+        "background_jobs",
+        "background_job_events",
+        "agent_plan_approvals",
+        "agent_plan_events",
     }
     assert set(Base.metadata.tables) == expected_tables
 

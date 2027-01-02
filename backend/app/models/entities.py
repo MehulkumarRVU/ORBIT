@@ -143,6 +143,12 @@ class AgentTask(Base):
     registry_version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
     definition_fingerprint: Mapped[str] = mapped_column(String(64), default="", server_default=text("''"))
     privacy_ceiling: Mapped[str] = mapped_column(String(20), default="local_only", server_default=text("'local_only'"))
+    routing_task_type: Mapped[str] = mapped_column(String(40), default="legacy", server_default=text("'legacy'"))
+    routing_explanation: Mapped[str] = mapped_column(Text, default="", server_default=text("''"))
+    routing_rejections_json: Mapped[str] = mapped_column(Text, default="[]", server_default=text("'[]'"))
+    decomposition_status: Mapped[str] = mapped_column(String(30), default="not_required", server_default=text("'not_required'"))
+    decomposition_json: Mapped[str] = mapped_column(Text, default="[]", server_default=text("'[]'"))
+    decomposition_fingerprint: Mapped[str] = mapped_column(String(64), default="", server_default=text("''"))
     objective: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="planned", index=True)  # planned | awaiting_approval | running | completed | failed
     steps_json: Mapped[str] = mapped_column(Text, default="[]")
@@ -155,6 +161,51 @@ class AgentTask(Base):
     last_execution_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class AgentPlanApproval(Base):
+    """Owner decision bound to one immutable decomposition snapshot."""
+
+    __tablename__ = "agent_plan_approvals"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "root_task_id", name="uq_agent_plan_approval_owner_task"),
+        Index("ix_agent_plan_approvals_status_expiry", "status", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    root_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    plan_fingerprint: Mapped[str] = mapped_column(String(64))
+    binding_sha256: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(20), default="proposed", index=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    admission_request_id: Mapped[str | None] = mapped_column(String(36), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class AgentPlanEvent(Base):
+    """Append-only lifecycle event for one owner-approved decomposition plan."""
+
+    __tablename__ = "agent_plan_events"
+    __table_args__ = (
+        Index("ix_agent_plan_events_owner_task_created", "owner_id", "root_task_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    approval_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_plan_approvals.id", ondelete="RESTRICT"), index=True
+    )
+    owner_id: Mapped[str] = mapped_column(String(80), index=True)
+    root_task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="RESTRICT"), index=True
+    )
+    plan_fingerprint: Mapped[str] = mapped_column(String(64))
+    event_type: Mapped[str] = mapped_column(String(30))
+    detail_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_utcnow)
 
 
 class AgentExecution(Base):

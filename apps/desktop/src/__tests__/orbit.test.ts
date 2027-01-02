@@ -134,4 +134,25 @@ describe("ORBIT Desktop API Client", () => {
       "/agent/tasks/task-1/execute?approval_ids=approval-123&approval_ids=approval-456"
     );
   });
+
+  it("keeps plan approval separate from idempotent execution admission", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ id: "approval-1", status: "approved" }))
+      .mockResolvedValueOnce(jsonResponse({ id: "job-1", state: "queued" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await orbitApi.decideDecompositionPlan("task-1", "f".repeat(64), "approve");
+    const [decisionUrl, decisionInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(decisionUrl).toContain("/agent/tasks/task-1/decomposition/decision");
+    expect(JSON.parse(decisionInit.body as string)).toEqual({
+      plan_fingerprint: "f".repeat(64),
+      decision: "approve",
+    });
+
+    await orbitApi.createAgentExecutionJob("task-1", "orbit-plan-task-1-fingerprint");
+    const [jobUrl, jobInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(jobUrl).toContain("/jobs");
+    expect(new Headers(jobInit.headers).get("Idempotency-Key")).toBe("orbit-plan-task-1-fingerprint");
+    expect(JSON.parse(jobInit.body as string)).toEqual({ task_id: "task-1", approval_ids: [] });
+  });
 });

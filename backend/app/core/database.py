@@ -107,6 +107,12 @@ def init_db(target_engine: Engine | None = None) -> None:
                 "registry_version": "INTEGER NOT NULL DEFAULT 1",
                 "definition_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
                 "privacy_ceiling": "VARCHAR(20) NOT NULL DEFAULT 'local_only'",
+                "routing_task_type": "VARCHAR(40) NOT NULL DEFAULT 'legacy'",
+                "routing_explanation": "TEXT NOT NULL DEFAULT ''",
+                "routing_rejections_json": "TEXT NOT NULL DEFAULT '[]'",
+                "decomposition_status": "VARCHAR(30) NOT NULL DEFAULT 'not_required'",
+                "decomposition_json": "TEXT NOT NULL DEFAULT '[]'",
+                "decomposition_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
                 "execution_owner_id": "VARCHAR(80)",
                 "execution_token": "VARCHAR(80)",
                 "execution_generation": "INTEGER NOT NULL DEFAULT 0",
@@ -320,6 +326,24 @@ def init_db(target_engine: Engine | None = None) -> None:
                 BEFORE DELETE ON background_job_events
                 BEGIN
                     SELECT RAISE(ABORT, 'background_job_events is append-only');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_plan_events_no_update
+                BEFORE UPDATE ON agent_plan_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_plan_events is append-only');
+                END
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TRIGGER IF NOT EXISTS agent_plan_events_no_delete
+                BEFORE DELETE ON agent_plan_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'agent_plan_events is append-only');
                 END
                 """
             )

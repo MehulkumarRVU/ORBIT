@@ -501,12 +501,16 @@ def test_legacy_sqlite_rows_are_backfilled_without_rewriting_payloads(tmp_path: 
                 "SELECT owner_id,content FROM memories WHERE id='legacy-memory'"
             ).one()
             task = connection.exec_driver_sql(
-                "SELECT owner_id,agent_id,registry_version,objective FROM agent_tasks WHERE id='legacy-task'"
+                "SELECT owner_id,agent_id,registry_version,objective,routing_task_type,routing_explanation,routing_rejections_json,"
+                "decomposition_status,decomposition_json,decomposition_fingerprint "
+                "FROM agent_tasks WHERE id='legacy-task'"
             ).one()
             indexes = {row[1] for row in connection.exec_driver_sql("PRAGMA index_list(memories)").all()}
         assert tuple(conversation) == ("owner", "Legacy conversation")
         assert tuple(memory) == ("owner", "preserve-me")
-        assert tuple(task) == ("owner", "orbit.generalist", 1, "preserve task")
+        assert tuple(task) == (
+            "owner", "orbit.generalist", 1, "preserve task", "legacy", "", "[]", "not_required", "[]", ""
+        )
         assert "uq_memories_owner_type_key_private" in indexes
         assert "uq_memories_type_key_private" not in indexes
     finally:

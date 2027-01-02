@@ -168,8 +168,43 @@ class AgentPlanRequest(BaseModel):
 
     objective: str = Field(min_length=3, max_length=2000)
     language: str = "en"
-    agent_id: str = Field(default="orbit.generalist", min_length=3, max_length=100)
+    agent_id: str | None = Field(default=None, min_length=3, max_length=100)
+    task_type: Literal["auto", "general", "coding", "research", "desktop"] = "auto"
+    required_capabilities: list[str] = Field(default_factory=list, max_length=12)
     privacy_ceiling: Literal["local_only", "cloud_allowed"] = "local_only"
+
+
+class DecompositionPlanDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plan_fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    decision: Literal["approve", "reject", "revoke"]
+
+
+class DecompositionPlanApprovalOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    owner_id: str
+    root_task_id: str
+    plan_fingerprint: str
+    status: Literal["proposed", "approved", "rejected", "expired", "revoked"]
+    expires_at: datetime
+    created_at: datetime
+    decided_at: datetime | None
+    admission_request_id: str | None
+
+
+class DecompositionPlanEventOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    owner_id: str
+    root_task_id: str
+    plan_fingerprint: str
+    event_type: str
+    detail_json: str
+    created_at: datetime
 
 
 class AgentTaskOut(ORMBase):
@@ -179,6 +214,12 @@ class AgentTaskOut(ORMBase):
     registry_version: int = 1
     definition_fingerprint: str = ""
     privacy_ceiling: str = "local_only"
+    routing_task_type: str = "legacy"
+    routing_explanation: str = ""
+    routing_rejections_json: str = "[]"
+    decomposition_status: str = "not_required"
+    decomposition_json: str = "[]"
+    decomposition_fingerprint: str = ""
     last_execution_id: str | None = None
     objective: str
     status: str
@@ -202,6 +243,7 @@ class AgentDefinitionOut(BaseModel):
     version: int
     definition_fingerprint: str
     context_access: str
+    task_specializations: list[str] = Field(default_factory=list)
 
 
 class AgentExecutionOut(ORMBase):

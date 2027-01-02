@@ -12,11 +12,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents.guards import is_delegated_child_task
+from app.agents.plan_approval import PlanApprovalError, append_plan_event, validate_approved_plan_for_admission
+from app.agents.registry import get_agent_registry
 from app.models.entities import (
     AgentDelegation,
     AgentExecution,
     AgentTask,
     AgentParentResume,
+    AgentPlanApproval,
     BackgroundJob,
     BackgroundJobEvent,
 )
@@ -138,7 +141,6 @@ class JobService:
         if is_delegated_child_task(self.db, task, owner_id=owner_id):
             self.db.rollback()
             raise JobConflictError("Admitted delegated child tasks cannot be enqueued through ordinary job execution.")
-
         validated_input = json.dumps({"task_id": task_id, "approval_ids": approval_ids}, separators=(",", ":"))
 
         decision = SecurityAuthority(self.db).authorize(
@@ -166,6 +168,38 @@ class JobService:
                 return prior
             self.db.rollback()
             raise JobConflictError("Idempotency key was already used for another job.")
+
+        if task.decomposition_status != "not_required":
+            if task.decomposition_status != "approved":
+                self.db.rollback()
+                raise JobConflictError("A decomposition plan must be explicitly approved before execution admission.")
+            approval = self.db.scalar(select(AgentPlanApproval).where(
+                AgentPlanApproval.owner_id == owner_id,
+                AgentPlanApproval.root_task_id == task.id,
+            ))
+            try:
+                if approval is None or approval.admission_request_id is not None:
+                    raise PlanApprovalError("Persisted plan approval is unavailable or already admitted.")
+                if approval.expires_at <= utcnow():
+                    approval.status = "expired"
+                    approval.decided_at = utcnow()
+                    task.decomposition_status = "expired"
+                    task.updated_at = approval.decided_at
+                    append_plan_event(self.db, approval, "expired", detail={"reason": "approval_ttl_elapsed"})
+                    self.db.commit()
+                    raise JobConflictError("Approved decomposition expired; create a new plan before execution.")
+                validate_approved_plan_for_admission(
+                    self.db,
+                    task=task,
+                    owner_id=owner_id,
+                    approval_id=approval.id,
+                    plan_fingerprint=task.decomposition_fingerprint,
+                    expected_request_id=None,
+                    registry=get_agent_registry(),
+                )
+            except PlanApprovalError as exc:
+                self.db.rollback()
+                raise JobConflictError("The approved decomposition is stale, expired, or inconsistent.") from exc
 
         if task.status not in {"planned", "awaiting_approval"}:
             self.db.rollback()

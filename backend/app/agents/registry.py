@@ -15,6 +15,7 @@ from app.models.entities import AgentDefinitionVersion
 
 KNOWN_TOOL_CATEGORIES = frozenset({"system", "desktop", "files", "developer", "utility"})
 KNOWN_CAPABILITIES = frozenset({"task.plan", *(f"tool.category.{category}" for category in KNOWN_TOOL_CATEGORIES)})
+KNOWN_TASK_SPECIALIZATIONS = frozenset({"coding", "research", "desktop"})
 AgentProviderPreference = Literal["local", "auto", "cloud"]
 PrivacyCeiling = Literal["local_only", "cloud_allowed"]
 
@@ -41,6 +42,10 @@ def _definition_payload(definition: AgentDefinition) -> dict[str, object]:
     if definition.delegation_policy_version > 0:
         payload["delegation_policy_version"] = definition.delegation_policy_version
         payload["allowed_child_agent_ids"] = list(definition.allowed_child_agent_ids)
+    # Empty metadata preserves fingerprints for existing definitions. Explicit
+    # specializations are security-relevant routing metadata and are fingerprinted.
+    if definition.task_specializations:
+        payload["task_specializations"] = sorted(definition.task_specializations)
     return payload
 
 
@@ -49,7 +54,7 @@ def definition_fingerprint(definition: AgentDefinition) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def pin_definition_version(db: Session, definition: AgentDefinition) -> str:
+def pin_definition_version(db: Session, definition: AgentDefinition, *, commit: bool = True) -> str:
     """Persist an immutable ID/version fingerprint, rejecting changed contents."""
     fingerprint = definition_fingerprint(definition)
     definition_json = json.dumps(
@@ -71,7 +76,8 @@ def pin_definition_version(db: Session, definition: AgentDefinition) -> str:
             AgentDefinitionVersion.version == definition.version,
         )
     )
-    db.commit()
+    if commit:
+        db.commit()
     if pinned is None or pinned.fingerprint != fingerprint or pinned.definition_json != definition_json:
         raise PermissionError(
             "Agent definition contents changed without an explicit registry version change."
@@ -100,6 +106,7 @@ class AgentDefinition:
     context_access: Literal["none"] = "none"
     delegation_policy_version: int = 0
     allowed_child_agent_ids: tuple[str, ...] = ()
+    task_specializations: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*", self.agent_id):
@@ -118,6 +125,10 @@ class AgentDefinition:
             raise ValueError("Agent enabled state must be boolean.")
         if not isinstance(self.capabilities, frozenset) or not isinstance(self.allowed_tool_categories, frozenset):
             raise ValueError("Agent capabilities and tool categories must be immutable sets.")
+        if not isinstance(self.task_specializations, frozenset):
+            raise ValueError("Agent task specializations must be an immutable set.")
+        if not self.task_specializations <= KNOWN_TASK_SPECIALIZATIONS:
+            raise ValueError("Agent task specializations contain an unknown category.")
         if not self.capabilities or not self.capabilities <= KNOWN_CAPABILITIES:
             raise ValueError("Agent capabilities contain an unknown or empty capability set.")
         if not self.allowed_tool_categories <= KNOWN_TOOL_CATEGORIES:
@@ -215,6 +226,51 @@ DEFAULT_AGENT_DEFINITIONS = (
         provider_preference="auto",
         preferred_model=None,
     ),
+    AgentDefinition(
+        agent_id="orbit.developer",
+        display_name="ORBIT Developer",
+        description="Plans bounded software development tasks with a restricted developer and file tool scope.",
+        role="software_development",
+        capabilities=frozenset({"task.plan", "tool.category.developer", "tool.category.files", "tool.category.utility"}),
+        allowed_tool_categories=frozenset({"developer", "files", "utility"}),
+        provider_preference="local",
+        preferred_model=None,
+        task_specializations=frozenset({"coding"}),
+    ),
+    AgentDefinition(
+        agent_id="orbit.researcher",
+        display_name="ORBIT Researcher",
+        description="Plans bounded local research and synthesis tasks using file and utility tools.",
+        role="research",
+        capabilities=frozenset({"task.plan", "tool.category.files", "tool.category.utility"}),
+        allowed_tool_categories=frozenset({"files", "utility"}),
+        provider_preference="local",
+        preferred_model=None,
+        task_specializations=frozenset({"research"}),
+    ),
+    AgentDefinition(
+        agent_id="orbit.desktop",
+        display_name="ORBIT Desktop",
+        description="Plans desktop tasks with desktop and utility tools; consequential operations retain approval gates.",
+        role="desktop_automation",
+        capabilities=frozenset({"task.plan", "tool.category.desktop", "tool.category.utility"}),
+        allowed_tool_categories=frozenset({"desktop", "utility"}),
+        provider_preference="local",
+        preferred_model=None,
+        task_specializations=frozenset({"desktop"}),
+    ),
+    AgentDefinition(
+        agent_id="orbit.coordinator",
+        display_name="ORBIT Coordinator",
+        description="Coordinates an owner-approved bounded plan with explicitly allowlisted specialist agents.",
+        role="task_coordinator",
+        capabilities=frozenset({"task.plan", *(f"tool.category.{category}" for category in KNOWN_TOOL_CATEGORIES)}),
+        allowed_tool_categories=KNOWN_TOOL_CATEGORIES,
+        provider_preference="local",
+        preferred_model=None,
+        delegation_policy_version=1,
+        allowed_child_agent_ids=("orbit.developer", "orbit.researcher", "orbit.desktop"),
+    ),
 )
 
 
@@ -252,7 +308,19 @@ class AgentRegistry:
             prior = latest_by_id.get(item.agent_id)
             if prior is None or item.version > prior.version:
                 latest_by_id[item.agent_id] = item
-        return tuple(sorted((item for item in latest_by_id.values() if item.enabled), key=lambda item: item.agent_id))
+        enabled = (item for item in latest_by_id.values() if item.enabled)
+        # Keep the established generalist first for clients that display this
+        # registry as the primary/default agent followed by available specialists.
+        return tuple(sorted(enabled, key=lambda item: (item.agent_id != "orbit.generalist", item.agent_id)))
+
+    def list_current(self) -> tuple[AgentDefinition, ...]:
+        """Return the latest definition for every ID, including disabled entries."""
+        latest_by_id: dict[str, AgentDefinition] = {}
+        for item in self._definitions:
+            prior = latest_by_id.get(item.agent_id)
+            if prior is None or item.version > prior.version:
+                latest_by_id[item.agent_id] = item
+        return tuple(sorted(latest_by_id.values(), key=lambda item: item.agent_id))
 
 
 _DEFAULT_REGISTRY = AgentRegistry()

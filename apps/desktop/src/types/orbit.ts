@@ -178,8 +178,23 @@ export interface AgentTask {
   steps_json: string;
   result_summary: string;
   requires_approval: boolean;
+  decomposition_status: string;
+  decomposition_json: string;
+  decomposition_fingerprint: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface DecompositionPlanApproval {
+  id: string;
+  owner_id: string;
+  root_task_id: string;
+  plan_fingerprint: string;
+  status: "proposed" | "approved" | "rejected" | "expired" | "revoked";
+  expires_at: string;
+  created_at: string;
+  decided_at: string | null;
+  admission_request_id: string | null;
 }
 
 export interface EmailDraft {

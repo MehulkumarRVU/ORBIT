@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.agents.orchestrator import AgentOrchestrator
+from app.agents.decomposition import TaskDecompositionError
+from app.agents.plan_approval import PlanApprovalError, decide_decomposition_plan
 from app.agents.registry import definition_fingerprint, get_agent_registry
 from app.core.database import get_db
 from app.intelligence.router import get_router
@@ -16,6 +19,9 @@ from app.schemas.schemas import (
     AgentPlanRequest,
     AgentTaskOut,
     AgentTaskExecutionJobRequest,
+    DecompositionPlanApprovalOut,
+    DecompositionPlanEventOut,
+    DecompositionPlanDecisionRequest,
     BackgroundJobOut,
     JobWorkerHealthOut,
     ToolExecuteRequest,
@@ -24,6 +30,8 @@ from app.schemas.schemas import (
 )
 from app.security.auth import require_owner_auth
 from app.security.auth import stable_owner_id
+from app.models.entities import AgentPlanEvent
+from app.security.zones import sanitize_sensitive_text
 from app.tools.registry import ToolRegistry
 
 router = APIRouter()
@@ -76,9 +84,13 @@ async def create_agent_plan(
             owner_id=stable_owner_id(actor),
             agent_id=payload.agent_id,
             privacy_ceiling=payload.privacy_ceiling,
+            task_type=payload.task_type,
+            required_capabilities=tuple(payload.required_capabilities),
         )
     except (LookupError, PermissionError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TaskDecompositionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return AgentTaskOut.model_validate(task)
 
 
@@ -97,6 +109,7 @@ def list_agents(_actor: str = Depends(require_owner_auth)) -> list[AgentDefiniti
         version=item.version,
         definition_fingerprint=definition_fingerprint(item),
         context_access=item.context_access,
+        task_specializations=sorted(item.task_specializations),
     ) for item in get_agent_registry().list_enabled()]
 
 
@@ -124,6 +137,68 @@ def approve_agent_task(
             detail="Agent steps cannot be approved directly. Create and approve exact server-side ApprovalRequests, then execute with their approval_id values.",
         )
     return AgentTaskOut.model_validate(task)
+
+
+@router.post(
+    "/agent/tasks/{task_id}/decomposition/decision",
+    response_model=DecompositionPlanApprovalOut,
+)
+def decide_agent_decomposition_plan(
+    task_id: str,
+    payload: DecompositionPlanDecisionRequest,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> DecompositionPlanApprovalOut:
+    try:
+        approval = decide_decomposition_plan(
+            db,
+            task_id=task_id,
+            owner_id=stable_owner_id(actor),
+            plan_fingerprint=payload.plan_fingerprint,
+            decision=payload.decision,
+            registry=get_agent_registry(),
+        )
+    except PlanApprovalError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return DecompositionPlanApprovalOut.model_validate(approval)
+
+
+@router.get(
+    "/agent/tasks/{task_id}/decomposition/events",
+    response_model=list[DecompositionPlanEventOut],
+)
+def list_agent_decomposition_events(
+    task_id: str,
+    db: Session = Depends(get_db),
+    actor: str = Depends(require_owner_auth),
+) -> list[DecompositionPlanEventOut]:
+    owner_id = stable_owner_id(actor)
+    task = AgentOrchestrator(db, get_router()).get_task(task_id, owner_id=owner_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Agent task not found")
+    events = db.scalars(
+        select(AgentPlanEvent)
+        .where(
+            AgentPlanEvent.root_task_id == task_id,
+            AgentPlanEvent.owner_id == owner_id,
+        )
+        .order_by(AgentPlanEvent.created_at, AgentPlanEvent.id)
+    ).all()
+    result: list[DecompositionPlanEventOut] = []
+    for event in events:
+        detail_json = event.detail_json
+        if sanitize_sensitive_text(detail_json) != detail_json:
+            detail_json = '{"redacted":true}'
+        result.append(DecompositionPlanEventOut(
+            id=event.id,
+            owner_id=event.owner_id,
+            root_task_id=event.root_task_id,
+            plan_fingerprint=event.plan_fingerprint,
+            event_type=event.event_type,
+            detail_json=detail_json,
+            created_at=event.created_at,
+        ))
+    return result
 
 
 @router.post("/agent/tasks/{task_id}/execute", response_model=AgentTaskOut)

@@ -33,6 +33,7 @@ from app.jobs.service import _event, utcnow
 from app.core.config import get_settings
 from app.models.entities import (
     AgentDelegation,
+    AgentDelegationRequest,
     AgentExecution,
     AgentExecutionCheckpoint,
     AgentParentResume,
@@ -93,6 +94,8 @@ def _execute_agent_task(
             raise JobExecutionError("task_missing", "The referenced agent task no longer exists.")
         if result.status == "cancelled":
             raise JobExecutionError("cancelled_or_stopped", "Task execution was blocked or cancelled by current security state.")
+        if result.status == "waiting_children":
+            return
         if result.status != "completed":
             raise JobExecutionError("agent_task_failed", "One or more agent task steps failed or were denied.")
 
@@ -823,7 +826,9 @@ class JobWorker:
                 await heartbeat
             except asyncio.CancelledError:
                 pass
-        if fence.lost.is_set():
+        if fence.loss_reason == "parent_yielded":
+            self._healthy()
+        elif fence.lost.is_set():
             self._degraded(fence.loss_reason or "lease_lost")
         else:
             self._healthy()
@@ -1007,6 +1012,10 @@ class JobWorker:
                     raise JobExecutionError("invalid_payload", "Stored job input failed validation.")
                 fence.assert_owned()
                 handler(payload, self.session_factory, fence)
+                if fence.loss_reason == "parent_yielded":
+                    if self._confirm_parent_yield(job_id, owner_id, generation):
+                        return
+                    raise ExecutionFenceLost("Parent yield did not persist a complete fenced state.")
                 fence.assert_owned()
             except Exception as exc:
                 error = exc
@@ -1210,6 +1219,50 @@ class JobWorker:
                 db.rollback()
                 self._finalize_cancel_if_requested(job_id, owner_id, token, generation)
                 fence.mark_lost("completion_fence_rejected")
+
+    def _confirm_parent_yield(self, job_id: str, owner_id: str, generation: int) -> bool:
+        """Recognize the committed yield written by admit_children as a clean boundary."""
+        with self.session_factory() as db:
+            job = db.get(BackgroundJob, job_id)
+            if (
+                job is None or job.owner_id != owner_id or job.state != "waiting_children"
+                or job.ownership_generation != generation or job.worker_token is not None
+            ):
+                return False
+            execution = db.scalar(select(AgentExecution).where(
+                AgentExecution.job_id == job_id,
+                AgentExecution.owner_id == owner_id,
+                AgentExecution.status == "waiting_children",
+                AgentExecution.ownership_generation == generation,
+            ))
+            if execution is None:
+                return False
+            task = db.scalar(select(AgentTask).where(
+                AgentTask.id == execution.task_id,
+                AgentTask.owner_id == owner_id,
+                AgentTask.last_execution_id == execution.id,
+                AgentTask.status == "waiting_children",
+                AgentTask.execution_token.is_(None),
+            ))
+            checkpoint = db.scalar(select(AgentExecutionCheckpoint).where(
+                AgentExecutionCheckpoint.execution_id == execution.id,
+                AgentExecutionCheckpoint.owner_id == owner_id,
+                AgentExecutionCheckpoint.job_id == job_id,
+                AgentExecutionCheckpoint.task_id == execution.task_id,
+                AgentExecutionCheckpoint.version == execution.checkpoint_version,
+                AgentExecutionCheckpoint.phase == "waiting_child",
+            ))
+            if task is None or checkpoint is None or checkpoint.delegation_request_id is None:
+                return False
+            request = db.get(AgentDelegationRequest, checkpoint.delegation_request_id)
+            return bool(
+                request is not None and request.owner_id == owner_id
+                and request.parent_execution_id == execution.id
+                and request.parent_task_id == task.id
+                and request.parent_job_id == job_id
+                and request.parent_checkpoint_version + 1 == checkpoint.version
+                and request.status == "admitted"
+            )
 
     def _finalize_delegated_records(
         self,

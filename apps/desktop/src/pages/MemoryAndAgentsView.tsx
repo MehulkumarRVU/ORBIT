@@ -33,8 +33,60 @@ interface PlannedStep {
   status: string;
 }
 
+interface DecompositionTask {
+  id: string;
+  description: string;
+  execution_order: number;
+  depends_on: string[];
+  expected_output: string;
+  assigned_agent: {
+    agent_id: string;
+    registry_version: number;
+    privacy_ceiling: string;
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseDecompositionTasks(serialized: string): DecompositionTask[] {
+  try {
+    const parsed: unknown = JSON.parse(serialized || "{}");
+    if (!isRecord(parsed) || !Array.isArray(parsed.tasks)) return [];
+    return parsed.tasks.flatMap((value): DecompositionTask[] => {
+      if (!isRecord(value) || !isRecord(value.assigned_agent)) return [];
+      const { id, description, execution_order, expected_output } = value;
+      const agent = value.assigned_agent;
+      if (
+        typeof id !== "string" ||
+        typeof description !== "string" ||
+        typeof execution_order !== "number" ||
+        typeof expected_output !== "string" ||
+        typeof agent.agent_id !== "string" ||
+        typeof agent.registry_version !== "number" ||
+        typeof agent.privacy_ceiling !== "string"
+      ) {
+        return [];
+      }
+      return [{
+        id,
+        description,
+        execution_order,
+        depends_on: Array.isArray(value.depends_on)
+          ? value.depends_on.filter((dependency): dependency is string => typeof dependency === "string")
+          : [],
+        expected_output,
+        assigned_agent: {
+          agent_id: agent.agent_id,
+          registry_version: agent.registry_version,
+          privacy_ceiling: agent.privacy_ceiling,
+        },
+      }];
+    });
+  } catch {
+    return [];
+  }
 }
 
 function parseAgentSteps(serialized: string): PlannedStep[] {
@@ -385,6 +437,35 @@ export function AgentsView() {
     }
   };
 
+  const decidePlan = async (task: AgentTask, decision: "approve" | "reject" | "revoke") => {
+    setBusy(true);
+    setApprovalNotice("");
+    try {
+      await orbitApi.decideDecompositionPlan(task.id, task.decomposition_fingerprint, decision);
+      setApprovalNotice(`Plan ${decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "revoked"}.`);
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "The plan decision could not be saved.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const admitPlan = async (task: AgentTask) => {
+    setBusy(true);
+    setApprovalNotice("");
+    try {
+      const idempotencyKey = `orbit-plan-${task.id}-${task.decomposition_fingerprint.slice(0, 16)}`;
+      const job = await orbitApi.createAgentExecutionJob(task.id, idempotencyKey);
+      setApprovalNotice(`Plan admitted to the sequential worker queue (${job.id}).`);
+      await loadAll();
+    } catch (caught) {
+      setApprovalNotice(caught instanceof Error ? caught.message : "The approved plan could not be admitted.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="h-full flex flex-col gap-4 overflow-y-auto pr-1">
       {/* Live Telemetry Row */}
@@ -434,6 +515,7 @@ export function AgentsView() {
         <div className="space-y-2.5">
           {tasks.map((task) => {
             const steps = parseAgentSteps(task.steps_json);
+            const decompositionTasks = parseDecompositionTasks(task.decomposition_json);
             const sensitiveSteps = steps.filter((step) => step.requires_approval && step.tool);
             const approvalIds = agentApprovalIds[task.id] ?? [];
             const allApprovalsApproved =
@@ -449,7 +531,12 @@ export function AgentsView() {
                       STATUS: {task.status.toUpperCase()} {task.result_summary ? `· ${task.result_summary}` : ""}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  {task.decomposition_status !== "not_required" ? (
+                    <span className="rounded-lg border border-cyan-400/30 px-2.5 py-1 text-[10px] font-mono uppercase text-cyan-200">
+                      PLAN {task.decomposition_status}
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-2">
                     {task.requires_approval ? (
                       <>
                       <button
@@ -496,26 +583,96 @@ export function AgentsView() {
                         <Play className="w-3.5 h-3.5" /> Run
                       </button>
                     )}
-                  </div>
-                </div>
-                {task.requires_approval && (
-                  <p className="text-[11px] text-amber-200/80">
-                    Exact request IDs: {approvalIds.length > 0 ? approvalIds.join(", ") : "not created"}
-                    {sensitiveSteps.length > 0 && ` · ${approvalIds.length}/${sensitiveSteps.length} request(s)`}
-                  </p>
-                )}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
-                  {steps.map((s) => (
-                    <div key={s.id} className="text-xs text-slate-300 bg-black/25 rounded-lg px-3 py-1.5 flex items-center justify-between">
-                      <span className="truncate">
-                        {s.id}. {s.title}
-                      </span>
-                      <span className="font-mono text-[10px] text-cyan-300 shrink-0 ml-2">
-                        {s.status ?? "pending"}
-                      </span>
                     </div>
-                  ))}
+                  )}
                 </div>
+                {task.decomposition_status !== "not_required" ? (
+                  <div className="space-y-3">
+                    <ol className="space-y-2">
+                      {decompositionTasks.map((item) => (
+                        <li key={item.id} className="rounded-lg bg-black/25 px-3 py-2 text-xs text-slate-300">
+                          <p className="font-medium text-slate-100">
+                            {item.execution_order}. {item.description}
+                          </p>
+                          <p className="mt-1 text-[11px] text-slate-400">
+                            {item.assigned_agent.agent_id} v{item.assigned_agent.registry_version}
+                            {" · "}{item.assigned_agent.privacy_ceiling}
+                            {item.depends_on.length > 0 ? ` · depends on ${item.depends_on.join(", ")}` : ""}
+                          </p>
+                          <p className="mt-1 text-[11px] text-slate-400">Expected: {item.expected_output}</p>
+                        </li>
+                      ))}
+                    </ol>
+                    <div className="flex flex-wrap gap-2">
+                      {task.decomposition_status === "proposed" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void decidePlan(task, "approve")}
+                            disabled={busy || decompositionTasks.length === 0}
+                            className="rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-3 py-1.5 text-xs text-emerald-200 disabled:opacity-50"
+                          >
+                            Approve plan
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void decidePlan(task, "reject")}
+                            disabled={busy}
+                            className="rounded-lg border border-rose-400/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 disabled:opacity-50"
+                          >
+                            Reject plan
+                          </button>
+                        </>
+                      )}
+                      {task.decomposition_status === "approved" && task.status === "planned" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void admitPlan(task)}
+                            disabled={busy}
+                            className="rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-3 py-1.5 text-xs text-cyan-100 disabled:opacity-50"
+                          >
+                            Admit plan
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void decidePlan(task, "revoke")}
+                            disabled={busy}
+                            className="rounded-lg border border-rose-400/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 disabled:opacity-50"
+                          >
+                            Revoke approval
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      {task.status === "waiting_children"
+                        ? "Plan admitted. Child tasks execute sequentially under the existing authorization checks."
+                        : "Approval does not queue or run work. Admission is a separate action and child tasks execute sequentially."}
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {task.requires_approval && (
+                      <p className="text-[11px] text-amber-200/80">
+                        Exact request IDs: {approvalIds.length > 0 ? approvalIds.join(", ") : "not created"}
+                        {sensitiveSteps.length > 0 && ` · ${approvalIds.length}/${sensitiveSteps.length} request(s)`}
+                      </p>
+                    )}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                      {steps.map((s) => (
+                        <div key={s.id} className="text-xs text-slate-300 bg-black/25 rounded-lg px-3 py-1.5 flex items-center justify-between">
+                          <span className="truncate">
+                            {s.id}. {s.title}
+                          </span>
+                          <span className="font-mono text-[10px] text-cyan-300 shrink-0 ml-2">
+                            {s.status ?? "pending"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
             );
           })}

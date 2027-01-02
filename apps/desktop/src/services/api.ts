@@ -6,6 +6,7 @@ import type {
   ChatLanguagePreference,
   ConversationDetailOut,
   ConversationOut,
+  DecompositionPlanApproval,
   EmergencyStopResult,
   EmailDraft,
   FreelanceLead,
@@ -210,6 +211,21 @@ export const orbitApi = {
       method: "POST",
     });
   },
+  decideDecompositionPlan: (
+    taskId: string,
+    planFingerprint: string,
+    decision: "approve" | "reject" | "revoke"
+  ) =>
+    request<DecompositionPlanApproval>(`/agent/tasks/${encodeURIComponent(taskId)}/decomposition/decision`, {
+      method: "POST",
+      body: JSON.stringify({ plan_fingerprint: planFingerprint, decision }),
+    }),
+  createAgentExecutionJob: (taskId: string, idempotencyKey: string) =>
+    request<{ id: string; state: string }>("/jobs", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify({ task_id: taskId, approval_ids: [] }),
+    }),
 
   // Email
   listEmailDrafts: () => request<EmailDraft[]>("/email/drafts"),

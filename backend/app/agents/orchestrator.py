@@ -18,6 +18,19 @@ from app.agents.checkpoints import (
     has_safe_resume_checkpoint,
     start_or_resume_background_execution,
 )
+from app.agents.delegation import ChildAdmission, admit_children
+from app.agents.decomposition import (
+    build_decomposition_plan,
+    decomposition_prompt,
+    should_decompose,
+)
+from app.agents.plan_approval import (
+    PlanApprovalError,
+    expire_plan_approval_if_due,
+    persist_proposed_plan_approval,
+    validate_decomposition_snapshot,
+)
+from app.models.entities import AgentPlanApproval
 from app.jobs.delegated_claims import (
     DelegatedChildExecutionAuthorization,
     validate_running_delegated_child,
@@ -27,6 +40,7 @@ from app.agents.parent_resumption import (
     start_parent_resume_checkpoint,
     validate_running_parent_resume,
 )
+from app.agents.routing import TaskType, route_agent
 from app.agents.task_reservation import (
     release_agent_task,
     reserve_agent_task,
@@ -200,17 +214,30 @@ class AgentOrchestrator:
         objective: str,
         *,
         owner_id: str = "owner",
-        agent_id: str = "orbit.generalist",
+        agent_id: str | None = None,
         privacy_ceiling: PrivacyCeiling = "local_only",
+        task_type: TaskType = "auto",
+        required_capabilities: tuple[str, ...] = (),
     ) -> AgentTask:
-        definition = self.registry.resolve(agent_id)
-        fingerprint = pin_definition_version(self.db, definition)
-        effective = intersect_agent_permissions(
-            KNOWN_CAPABILITIES,
-            "auto",
-            definition,
-            parent_privacy_ceiling=privacy_ceiling,
+        decomposition_needed = should_decompose(objective)
+        requested_agent_id = "orbit.coordinator" if decomposition_needed and agent_id is None else agent_id
+        root_task_type = (
+            "general"
+            if decomposition_needed and agent_id is None and task_type == "auto"
+            else task_type
         )
+        routing = route_agent(
+            self.db,
+            self.registry,
+            objective=objective,
+            requested_agent_id=requested_agent_id,
+            task_type=root_task_type,
+            required_capabilities=required_capabilities,
+            privacy_ceiling=privacy_ceiling,
+        )
+        definition = routing.definition
+        fingerprint = pin_definition_version(self.db, definition)
+        effective = routing.permissions
         if "task.plan" not in effective.capabilities:
             raise PermissionError("Agent capability policy does not permit task planning.")
         decision = self.security.authorize(
@@ -227,6 +254,9 @@ class AgentOrchestrator:
                 registry_version=definition.version,
                 definition_fingerprint=fingerprint,
                 privacy_ceiling=effective.privacy_ceiling,
+                routing_task_type=routing.task_type,
+                routing_explanation=routing.explanation,
+                routing_rejections_json=json.dumps(routing.rejection_reasons, ensure_ascii=False),
                 objective=safe_objective,
                 status="cancelled",
                 steps_json="[]",
@@ -265,6 +295,32 @@ class AgentOrchestrator:
         if not steps:
             steps = _heuristic_plan(objective)
 
+        decomposition_status = "not_required"
+        decomposition_json = "[]"
+        decomposition_fingerprint = ""
+        task_id = str(uuid4())
+        if decomposition_needed:
+            proposed = await self.router.generate_with_offline_fallback(
+                decomposition_prompt(objective),
+                fallback_text="",
+                preference=effective.provider_preference,
+                model=definition.preferred_model,
+                privacy_ceiling=effective.privacy_ceiling,
+            )
+            decomposition, decomposition_fingerprint = build_decomposition_plan(
+                self.db,
+                self.registry,
+                raw_text=proposed.result.text,
+                owner_id=owner_id,
+                root_task_id=task_id,
+                root_definition=definition,
+                root_permissions=effective,
+            )
+            decomposition_json = json.dumps(
+                decomposition, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+            decomposition_status = "proposed"
+
         # Approval requirements come from SecurityAuthority, never model output.
         sanitized: list[dict[str, Any]] = []
         requires_approval = False
@@ -287,18 +343,40 @@ class AgentOrchestrator:
                 }
             )
 
+        if decomposition_status == "proposed":
+            sanitized = [{
+                "id": 1,
+                "title": "Admit the explicitly approved sequential decomposition plan",
+                "tool": None,
+                "arguments": {},
+                "requires_approval": False,
+                "status": "pending",
+                "output": None,
+            }]
+            requires_approval = False
+
         task = AgentTask(
+            id=task_id,
             owner_id=owner_id,
             agent_id=definition.agent_id,
             registry_version=definition.version,
             definition_fingerprint=fingerprint,
             privacy_ceiling=effective.privacy_ceiling,
+            routing_task_type=routing.task_type,
+            routing_explanation=routing.explanation,
+            routing_rejections_json=json.dumps(routing.rejection_reasons, ensure_ascii=False),
+            decomposition_status=decomposition_status,
+            decomposition_json=decomposition_json,
+            decomposition_fingerprint=decomposition_fingerprint,
             objective=objective.strip(),
             status="awaiting_approval" if requires_approval else "planned",
             steps_json=json.dumps(sanitized),
             requires_approval=requires_approval,
         )
         self.db.add(task)
+        if decomposition_status == "proposed":
+            self.db.flush()
+            persist_proposed_plan_approval(self.db, task)
         self.db.commit()
         self.db.refresh(task)
         return task
@@ -490,6 +568,21 @@ class AgentOrchestrator:
             raise PermissionError("Delegated child task disappeared after planning.")
         return refreshed
 
+    def _approved_decomposition_children(
+        self, task: AgentTask, approval: AgentPlanApproval, *, owner_id: str,
+    ) -> tuple[tuple[str, int, str], ...]:
+        snapshot = validate_decomposition_snapshot(
+            self.db,
+            task,
+            owner_id=owner_id,
+            expected_fingerprint=task.decomposition_fingerprint,
+            registry=self.registry,
+            require_delegation_policy=True,
+        )
+        if approval.owner_id != owner_id or approval.root_task_id != task.id:
+            raise PlanApprovalError("Plan approval owner or root task is inconsistent.")
+        return snapshot.children
+
     def execute(
         self,
         task_id: str,
@@ -505,6 +598,10 @@ class AgentOrchestrator:
         task = self.get_task(task_id, owner_id=owner_id)
         if not task:
             return None
+        if task.decomposition_status != "not_required" and (
+            task.decomposition_status != "approved" or execution_fence is None
+        ):
+            raise PermissionError("Decomposition roots require explicit approval and a fenced background path.")
         is_delegated = is_delegated_child_task(self.db, task, owner_id=owner_id)
         if delegated_authorization is not None and parent_resume_authorization is not None:
             raise PermissionError("Child execution cannot authorize parent resumption.")
@@ -893,6 +990,57 @@ class AgentOrchestrator:
                 self.db.commit()
             else:
                 reservation.assert_owned(self.db)
+
+        if (
+            task.decomposition_status == "approved"
+            and parent_resume_authorization is None
+            and delegated_authorization is None
+        ):
+            if (
+                not background_execution
+                or delegated_authorization is not None
+                or parent_resume_authorization is not None
+                or cursor is None
+            ):
+                raise PermissionError("Approved decomposition admission requires its ordinary fenced root job.")
+            assert_execution_ownership()
+            approval = self.db.scalar(select(AgentPlanApproval).where(
+                AgentPlanApproval.owner_id == owner_id,
+                AgentPlanApproval.root_task_id == task.id,
+            ))
+            if approval is None or approval.status != "approved":
+                raise PermissionError("The persisted decomposition approval is unavailable.")
+            try:
+                result = admit_children(
+                    execution_fence.session_factory,
+                    parent_context=execution_context,
+                    parent_reservation=reservation,
+                    parent_fence=execution_fence,
+                    parent_step_id=0,
+                    expected_checkpoint_version=checkpoint_version,
+                    request_key=f"plan:{approval.id}:{task.decomposition_fingerprint}",
+                    children=tuple(
+                        ChildAdmission(agent_id, version, objective)
+                        for agent_id, version, objective in self._approved_decomposition_children(
+                            task, approval, owner_id=owner_id,
+                        )
+                    ),
+                    registry=self.registry,
+                    plan_approval_id=approval.id,
+                    plan_fingerprint=task.decomposition_fingerprint,
+                )
+            except (PlanApprovalError, ValueError) as exc:
+                expire_plan_approval_if_due(
+                    self.db, approval_id=approval.id, owner_id=owner_id,
+                )
+                raise PermissionError("Approved decomposition could not be safely admitted.") from exc
+            if not result.children:
+                raise PermissionError("Approved decomposition admission returned no child records.")
+            self.db.expire_all()
+            yielded_task = self.get_task(task_id, owner_id=owner_id)
+            if yielded_task is None or yielded_task.status != "waiting_children":
+                raise PermissionError("Parent yield did not persist with its admitted child batch.")
+            return yielded_task
 
         completed = 0
         failed = 0

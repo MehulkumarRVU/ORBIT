@@ -413,6 +413,69 @@ def test_background_job_api_is_idempotent_and_owner_protected(client: TestClient
     assert "input_json" not in created.json()
 
 
+def test_decomposition_approval_api_requires_exact_fingerprint_and_separate_job_action(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proposal = json.dumps([
+        {"id": "research", "description": "Research relevant local project files and summarize behavior.",
+         "required_capabilities": ["tool.category.files"], "task_type": "research", "depends_on": [],
+         "expected_output": "A concise findings summary."},
+        {"id": "implement", "description": "Implement the approved bounded code change from findings.",
+         "required_capabilities": ["tool.category.developer"], "task_type": "coding", "depends_on": ["research"],
+         "expected_output": "A bounded code change."},
+    ])
+
+    class DecompositionRouter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_with_offline_fallback(self, _messages, **_options):
+            self.calls += 1
+            content = "[]" if self.calls == 1 else proposal
+            return SimpleNamespace(result=SimpleNamespace(text=content))
+
+    monkeypatch.setattr("app.api.v1.tools_and_agents.get_router", lambda: DecompositionRouter())
+    planned = client.post(
+        "/api/v1/agent/plan",
+        json={"objective": "Research the current API, then implement a fix and finally run regression tests."},
+    )
+    assert planned.status_code == 201
+    body = planned.json()
+    assert body["decomposition_status"] == "proposed"
+    task_id = body["id"]
+    fingerprint = body["decomposition_fingerprint"]
+    assert client.post(
+        "/api/v1/jobs", json={"task_id": task_id, "approval_ids": []},
+        headers={"Idempotency-Key": "m33-plan-before-approval"},
+    ).status_code == 409
+    assert client.get("/api/v1/jobs").json() == []
+
+    approved = client.post(
+        f"/api/v1/agent/tasks/{task_id}/decomposition/decision",
+        json={"decision": "approve", "plan_fingerprint": fingerprint},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    assert client.get("/api/v1/jobs").json() == []
+
+    root_job = client.post(
+        "/api/v1/jobs", json={"task_id": task_id, "approval_ids": []},
+        headers={"Idempotency-Key": "m33-plan-after-approval"},
+    )
+    assert root_job.status_code == 202
+    repeated = client.post(
+        "/api/v1/jobs", json={"task_id": task_id, "approval_ids": []},
+        headers={"Idempotency-Key": "m33-plan-after-approval"},
+    )
+    assert repeated.status_code == 202
+    assert repeated.json()["id"] == root_job.json()["id"]
+    events = client.get(f"/api/v1/agent/tasks/{task_id}/decomposition/events")
+    assert events.status_code == 200
+    assert [event["event_type"] for event in events.json()] == ["proposed", "approved"]
+    assert "Research relevant local project files" not in events.text
+    assert "binding_sha256" not in events.text
+
+
 def test_background_job_cancel_api_is_authenticated_and_owner_scoped(client: TestClient) -> None:
     task_response = client.post("/api/v1/agent/plan", json={"objective": "Check local system time"})
     task_id = task_response.json()["id"]

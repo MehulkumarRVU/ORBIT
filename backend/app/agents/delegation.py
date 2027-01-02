@@ -19,6 +19,11 @@ from app.agents.registry import (
     definition_fingerprint,
     intersect_agent_permissions,
 )
+from app.agents.plan_approval import (
+    PlanApprovalError,
+    mark_plan_admitted,
+    validate_approved_plan_for_admission,
+)
 from app.core.config import get_settings
 from app.jobs.fencing import JobLeaseFence
 from app.jobs.service import _event, count_pending_jobs, utcnow
@@ -694,6 +699,8 @@ def admit_children(
     request_key: str,
     children: tuple[ChildAdmission, ...],
     registry: AgentRegistry,
+    plan_approval_id: str | None = None,
+    plan_fingerprint: str | None = None,
 ) -> AdmissionResult:
     """Atomically persist an internal child batch and yield its live parent.
 
@@ -711,6 +718,8 @@ def admit_children(
         raise DelegationAdmissionError("Parent execution identity is incomplete.")
     if parent_context.context_access != "none":
         raise DelegationAdmissionError("M1 does not permit delegated context sharing.")
+    if (plan_approval_id is None) != (plan_fingerprint is None):
+        raise DelegationAdmissionError("Approved plan identity is incomplete.")
     if parent_context.privacy_ceiling not in {"local_only", "cloud_allowed"}:
         raise DelegationAdmissionError("Parent privacy ceiling is missing or invalid.")
     if len({item.agent_id for item in children}) != len(children):
@@ -753,6 +762,29 @@ def admit_children(
                 ))
                 if replay_parent is None:
                     raise DelegationAdmissionError("Persisted replay parent identity is unavailable.")
+                if plan_approval_id is not None and plan_fingerprint is not None:
+                    try:
+                        plan_task = db.get(AgentTask, parent_context.task_id)
+                        if plan_task is None:
+                            raise PlanApprovalError("Approved plan root task is unavailable.")
+                        snapshot = validate_approved_plan_for_admission(
+                            db,
+                            task=plan_task,
+                            owner_id=parent_context.owner_id,
+                            approval_id=plan_approval_id,
+                            plan_fingerprint=plan_fingerprint,
+                            expected_request_id=prior.id,
+                            registry=registry,
+                        )
+                        if tuple(
+                            ChildAdmission(agent_id, version, objective)
+                            for agent_id, version, objective in snapshot.children
+                        ) != clean_children:
+                            raise PlanApprovalError("Replay children differ from the approved plan.")
+                    except PlanApprovalError as exc:
+                        raise DelegationAdmissionError("Approved plan replay is no longer valid.") from exc
+                elif plan_approval_id is not None or plan_fingerprint is not None:
+                    raise DelegationAdmissionError("Approved plan identity is incomplete.")
                 _assert_persisted_parent_lineage(
                     db,
                     replay_parent,
@@ -797,6 +829,28 @@ def admit_children(
             ))
             if parent is None:
                 raise ExecutionFenceLost("Parent execution checkpoint or ownership changed.")
+            if plan_approval_id is not None and plan_fingerprint is not None:
+                try:
+                    plan_task = db.get(AgentTask, parent.task_id)
+                    if plan_task is None:
+                        raise PlanApprovalError("Approved plan root task is unavailable.")
+                    snapshot = validate_approved_plan_for_admission(
+                        db,
+                        task=plan_task,
+                        owner_id=parent.owner_id,
+                        approval_id=plan_approval_id,
+                        plan_fingerprint=plan_fingerprint,
+                        expected_request_id=None,
+                        registry=registry,
+                    )
+                    expected_children = tuple(
+                        ChildAdmission(agent_id, version, objective)
+                        for agent_id, version, objective in snapshot.children
+                    )
+                    if expected_children != clean_children:
+                        raise PlanApprovalError("Admission children differ from the approved plan.")
+                except PlanApprovalError as exc:
+                    raise DelegationAdmissionError("Approved plan is stale or inconsistent.") from exc
             if (
                 parent_task.agent_id != parent.agent_id
                 or parent_task.registry_version != parent.registry_version
@@ -930,6 +984,14 @@ def admit_children(
             )
             db.add(request)
             db.flush()
+            if plan_approval_id is not None and plan_fingerprint is not None:
+                mark_plan_admitted(
+                    db,
+                    approval_id=plan_approval_id,
+                    owner_id=parent.owner_id,
+                    plan_fingerprint=plan_fingerprint,
+                    request_id=request_id,
+                )
             admitted: list[AdmittedChild] = []
             for ordinal, ((child, definition, fingerprint, categories, privacy, provider_preference), identity) in enumerate(
                 zip(resolved, child_identity_manifest, strict=True)

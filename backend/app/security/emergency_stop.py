@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.models.entities import (
     AgentExecution,
+    AgentPlanApproval,
+    AgentPlanEvent,
     AgentTask,
     AgentDelegation,
     AgentParentResume,
@@ -87,6 +89,33 @@ def trigger_emergency_stop(
         )
     )
     cancelled_tasks = int(task_res.rowcount or 0)
+    pending_plan_approvals = list(db.scalars(
+        select(AgentPlanApproval).where(
+            AgentPlanApproval.status.in_(("proposed", "approved")),
+            AgentPlanApproval.admission_request_id.is_(None),
+        )
+    ).all())
+    for approval in pending_plan_approvals:
+        approval.status = "revoked"
+        approval.decided_at = now
+        db.execute(
+            update(AgentTask)
+            .where(
+                AgentTask.id == approval.root_task_id,
+                AgentTask.owner_id == approval.owner_id,
+                AgentTask.decomposition_status.in_(("proposed", "approved")),
+            )
+            .values(decomposition_status="revoked", updated_at=now)
+        )
+        db.add(AgentPlanEvent(
+            approval_id=approval.id,
+            owner_id=approval.owner_id,
+            root_task_id=approval.root_task_id,
+            plan_fingerprint=approval.plan_fingerprint,
+            event_type="revoked",
+            detail_json='{"reason":"emergency_stop"}',
+            created_at=now,
+        ))
     db.execute(
         update(AgentExecution)
         .where(AgentExecution.status.in_(["running", "waiting_children", "admitted"]))
